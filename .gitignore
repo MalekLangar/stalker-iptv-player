@@ -1,0 +1,25 @@
+﻿# Dependencies & Frontend Build
+node_modules/
+dist/
+.svelte-kit/
+
+# Rust & Tauri Build Artifacts
+src-tauri/target/
+*.exe
+*.msi
+*.dmg
+*.AppImage
+*.deb
+
+# Secrets, Logs & Local App Data
+.env
+.env.*
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.idea/

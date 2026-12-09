@@ -1,0 +1,816 @@
+<script lang="ts">
+  import { onDestroy, tick, untrack } from 'svelte';
+  import {
+    Search,
+    Play,
+    ExternalLink,
+    Star,
+    Clock,
+    RefreshCw,
+    Tv,
+    Minus,
+    Plus,
+    X,
+    Copy,
+  } from 'lucide-svelte';
+  import {
+    api,
+    formatOffsetLabel,
+    markImageFailed,
+    pruneRecord,
+    pruneSlotMap,
+    trackThumbnailUrl,
+  } from '../api';
+  import type {
+    CategoryItem,
+    ChannelEpgSummary,
+    ChannelItem,
+    EpgProgram,
+    FavoriteItem,
+    PortalProfile,
+  } from '../types';
+  import VirtualList from './VirtualList.svelte';
+  import MiniPlayer from './MiniPlayer.svelte';
+
+  interface Props {
+    portal: PortalProfile;
+    favorites: FavoriteItem[];
+    defaultToVlc: boolean;
+    onToggleFavorite: (item: FavoriteItem) => void;
+    onOffsetUpdated: (newMinutes: number) => void;
+    onNotify: (msg: string, isError?: boolean) => void;
+  }
+
+  let {
+    portal,
+    favorites,
+    defaultToVlc: _defaultToVlc,
+    onToggleFavorite,
+    onOffsetUpdated,
+    onNotify,
+  }: Props = $props();
+
+  let categories: CategoryItem[] = $state([]);
+  let categoryFilter = $state('');
+  let selectedCategoryId = $state('*');
+  let channelSearch = $state('');
+  let debouncedSearch = $state('');
+
+  let channelSlots: Record<number, ChannelItem> = $state({});
+  let pageRanges: Array<{ page: number; start: number; end: number }> = [];
+  let loadedCount = $state(0);
+  let totalChannels = $state(0);
+  let currentPage = $state(0);
+  let hasMore = $state(true);
+  let loadingPage = $state(false);
+  let requestId = 0;
+  const hydratingPages = new Set<number>();
+
+  let selectedChannel: ChannelItem | null = $state(null);
+  let selectedEpg: ChannelEpgSummary | null = $state(null);
+  let batchEpg: Record<string, ChannelEpgSummary> = $state({});
+  let loadingEpg = $state(false);
+  let nowTick = $state(Math.floor(Date.now() / 1000));
+
+  let miniPlayerStreamUrl: string | null = $state(null);
+  let miniPlayerTitle = $state('');
+  let playbackBusy = $state(false);
+  let copyingUrl = $state(false);
+  let miniPlayerRef: ReturnType<typeof MiniPlayer> | undefined = $state();
+  let virtualListRef: ReturnType<typeof VirtualList<ChannelItem>> | undefined = $state();
+
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let hoverEpgTimer: ReturnType<typeof setTimeout> | null = null;
+  let visibleEpgTimer: ReturnType<typeof setTimeout> | null = null;
+  let epgChannelSeq = 0;
+
+  const epgTickInterval = setInterval(() => {
+    nowTick = Math.floor(Date.now() / 1000);
+  }, 15_000);
+
+  let filteredCategories = $derived(
+    categories.filter((c) =>
+      c.title.toLowerCase().includes(categoryFilter.trim().toLowerCase())
+    )
+  );
+
+  let favoriteIds = $derived(
+    new Set(
+      favorites
+        .filter((f) => f.portal_id === portal.id && f.kind === 'live')
+        .map((f) => f.item_id)
+    )
+  );
+
+  $effect(() => {
+    const _pid = portal.id;
+    untrack(() => {
+      initLiveTv();
+    });
+  });
+
+  onDestroy(() => {
+    clearInterval(epgTickInterval);
+    if (searchTimer) clearTimeout(searchTimer);
+    if (hoverEpgTimer) clearTimeout(hoverEpgTimer);
+    if (visibleEpgTimer) clearTimeout(visibleEpgTimer);
+    miniPlayerRef?.destroyPlayer();
+    miniPlayerStreamUrl = null;
+    api.cancelCatalogRequests('live').catch(() => {});
+  });
+
+  function computeEpgProgress(prog: EpgProgram, nowSec: number): number {
+    if (nowSec >= prog.end_ts) return 100;
+    if (nowSec <= prog.start_ts) return 0;
+    const span = Math.max(1, prog.end_ts - prog.start_ts);
+    return Math.min(100, Math.max(0, ((nowSec - prog.start_ts) / span) * 100));
+  }
+
+  function effectiveCategory(): string {
+    return debouncedSearch ? '*' : selectedCategoryId;
+  }
+
+  function handleSearchInput(e: Event) {
+    const q = (e.currentTarget as HTMLInputElement).value;
+    channelSearch = q;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+
+    const trimmed = q.trim();
+    if (!trimmed) {
+      if (debouncedSearch !== '') {
+        debouncedSearch = '';
+        resetAndLoad(selectedCategoryId, '');
+      }
+      return;
+    }
+
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      debouncedSearch = trimmed;
+      resetAndLoad('*', trimmed);
+    }, 300);
+  }
+
+  function clearSearch() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    channelSearch = '';
+    if (debouncedSearch !== '') {
+      debouncedSearch = '';
+      resetAndLoad(selectedCategoryId, '');
+    }
+  }
+
+  async function initLiveTv() {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    selectedCategoryId = '*';
+    channelSearch = '';
+    debouncedSearch = '';
+    const seq = ++requestId;
+    resetListState();
+
+    try {
+      await Promise.all([
+        api.getLiveCategories().then((cats) => {
+          if (seq === requestId) categories = cats;
+        }),
+        fetchLivePage(1, true, seq, '*', ''),
+      ]);
+    } catch (err) {
+      if (seq === requestId) {
+        onNotify(String(err), true);
+      }
+    }
+  }
+
+  function resetListState() {
+    channelSlots = {};
+    pageRanges = [];
+    hydratingPages.clear();
+    loadedCount = 0;
+    totalChannels = 0;
+    currentPage = 0;
+    hasMore = true;
+  }
+
+  async function resetAndLoad(catId: string, query: string) {
+    const seq = ++requestId;
+    resetListState();
+    loadingPage = false;
+    virtualListRef?.scrollToTop();
+    await fetchLivePage(1, true, seq, catId, query);
+  }
+
+  async function selectCategory(catId: string) {
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    selectedCategoryId = catId;
+    channelSearch = '';
+    debouncedSearch = '';
+    await resetAndLoad(catId, '');
+  }
+
+  async function fetchLivePage(
+    targetPage: number,
+    isReset: boolean,
+    seq: number,
+    catId = effectiveCategory(),
+    query = debouncedSearch
+  ) {
+    if (!isReset && (loadingPage || !hasMore)) return;
+    loadingPage = true;
+    try {
+      const res = await api.getLiveChannelsPage({
+        categoryId: catId,
+        page: targetPage,
+        search: query,
+        reset: isReset,
+      });
+
+      if (res.cancelled || seq !== requestId) return;
+
+      totalChannels = res.total_items;
+      currentPage = res.page;
+      const totalPages = Math.max(1, Math.ceil(res.total_items / Math.max(1, res.page_size)));
+      hasMore = res.items.length > 0 && res.page < totalPages;
+
+      const startOffset = isReset ? 0 : loadedCount;
+      const nextSlots = isReset ? {} : { ...channelSlots };
+      res.items.forEach((item, idx) => {
+        nextSlots[startOffset + idx] = item;
+      });
+      const endOffset = startOffset + res.items.length;
+      pageRanges = isReset
+        ? [{ page: res.page, start: startOffset, end: endOffset }]
+        : [...pageRanges, { page: res.page, start: startOffset, end: endOffset }];
+      loadedCount = endOffset;
+      channelSlots = pruneSlotMap(nextSlots, Math.max(0, endOffset - 1), 240);
+
+      if (!selectedChannel && res.items.length > 0) {
+        selectChannel(res.items[0]);
+      }
+      scheduleVisibleEpg(startOffset, Math.min(endOffset, startOffset + 10));
+    } catch (err) {
+      if (seq === requestId) {
+        onNotify(String(err), true);
+      }
+    } finally {
+      if (seq === requestId) {
+        loadingPage = false;
+      }
+    }
+  }
+
+  function loadMore() {
+    if (!loadingPage && hasMore && loadedCount > 0) {
+      fetchLivePage(currentPage + 1, false, requestId);
+    }
+  }
+
+  function handleRangeChange(startIdx: number, endIdx: number) {
+    if (loadedCount === 0) return;
+
+    const missingPages = new Set<number>();
+    const clampedEnd = Math.min(endIdx, loadedCount);
+    for (let i = startIdx; i < clampedEnd; i++) {
+      if (!channelSlots[i]) {
+        const range = pageRanges.find((r) => i >= r.start && i < r.end);
+        if (range && !hydratingPages.has(range.page)) {
+          missingPages.add(range.page);
+        }
+      }
+    }
+    if (missingPages.size > 0) {
+      hydrateMissingPages(Array.from(missingPages), startIdx, requestId);
+    }
+
+    scheduleVisibleEpg(startIdx, clampedEnd);
+  }
+
+  async function hydrateMissingPages(pages: number[], anchorIdx: number, seq: number) {
+    const cat = effectiveCategory();
+    const q = debouncedSearch;
+    for (const p of pages) {
+      hydratingPages.add(p);
+      try {
+        const res = await api.getLiveChannelsPage({
+          categoryId: cat,
+          page: p,
+          search: q,
+          reset: false,
+        });
+        if (res.cancelled || seq !== requestId) return;
+        const range = pageRanges.find((r) => r.page === p);
+        if (range) {
+          const nextSlots = { ...channelSlots };
+          res.items.forEach((item, idx) => {
+            if (range.start + idx < range.end) {
+              nextSlots[range.start + idx] = item;
+            }
+          });
+          channelSlots = pruneSlotMap(nextSlots, anchorIdx, 240);
+        }
+      } catch {
+      } finally {
+        hydratingPages.delete(p);
+      }
+    }
+  }
+
+  function scheduleVisibleEpg(startIdx: number, endIdx: number) {
+    if (visibleEpgTimer) clearTimeout(visibleEpgTimer);
+    visibleEpgTimer = setTimeout(() => {
+      refreshVisibleEpg(startIdx, endIdx);
+    }, 300);
+  }
+
+  async function refreshVisibleEpg(startIdx: number, endIdx: number) {
+    const ids: string[] = [];
+    for (let i = startIdx; i < endIdx && ids.length < 10; i++) {
+      const ch = channelSlots[i];
+      if (ch && !batchEpg[ch.id]) {
+        ids.push(ch.id);
+      }
+    }
+    if (ids.length === 0) return;
+    try {
+      const summaries = await api.getBatchNowPlaying(ids);
+      batchEpg = pruneRecord({ ...batchEpg, ...summaries }, 60);
+    } catch {}
+  }
+
+  function scheduleHoverEpg(ch: ChannelItem) {
+    if (batchEpg[ch.id]) return;
+    if (hoverEpgTimer) clearTimeout(hoverEpgTimer);
+    hoverEpgTimer = setTimeout(async () => {
+      try {
+        const summary = await api.getChannelEpg(ch.id, false);
+        batchEpg = pruneRecord({ ...batchEpg, [ch.id]: summary }, 60);
+      } catch {}
+    }, 300);
+  }
+
+  async function selectChannel(ch: ChannelItem) {
+    selectedChannel = ch;
+    const seq = ++epgChannelSeq;
+    loadingEpg = true;
+    try {
+      const summary = await api.getChannelEpg(ch.id, false);
+      if (seq !== epgChannelSeq) return;
+      selectedEpg = summary;
+      batchEpg = pruneRecord({ ...batchEpg, [ch.id]: summary }, 60);
+    } catch {
+      if (seq === epgChannelSeq) selectedEpg = null;
+    } finally {
+      if (seq === epgChannelSeq) loadingEpg = false;
+    }
+  }
+
+  async function stopActiveMiniPlayer() {
+    const wasPlaying = Boolean(miniPlayerStreamUrl);
+    miniPlayerRef?.destroyPlayer();
+    miniPlayerStreamUrl = null;
+    await tick();
+    if (wasPlaying) {
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+  }
+
+  async function handlePlayChannel(ch: ChannelItem, forceVlc?: boolean) {
+    if (playbackBusy) return;
+    playbackBusy = true;
+    try {
+      await stopActiveMiniPlayer();
+      const res = await api.playMedia({
+        mediaType: 'itv',
+        itemId: ch.id,
+        title: `${ch.number ? ch.number + ' - ' : ''}${ch.name}`,
+        poster: ch.logo,
+        cmd: ch.cmd,
+        forceVlc,
+      });
+
+      if (res.launched_vlc) {
+        onNotify(`Launched "${ch.name}" in VLC`);
+      } else {
+        if (res.vlc_error) onNotify(res.vlc_error, true);
+        miniPlayerTitle = res.title;
+        miniPlayerStreamUrl = res.proxy_url;
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      playbackBusy = false;
+    }
+  }
+
+  async function handleCopyStreamUrl(ch: ChannelItem) {
+    if (copyingUrl || playbackBusy) return;
+    copyingUrl = true;
+    try {
+      await stopActiveMiniPlayer();
+      const url = await api.resolveStreamUrl({
+        mediaType: 'itv',
+        cmd: ch.cmd,
+        channelId: ch.id,
+      });
+      await navigator.clipboard.writeText(url);
+      onNotify(`Copied stream URL for "${ch.name}"`);
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      copyingUrl = false;
+    }
+  }
+
+  async function adjustEpgOffset(deltaMinutes: number) {
+    const next = Math.max(-720, Math.min(720, portal.epg_offset_minutes + deltaMinutes));
+    try {
+      const saved = await api.updateEpgOffset(portal.id, next);
+      onOffsetUpdated(saved);
+      if (selectedChannel) {
+        selectedEpg = await api.getChannelEpg(selectedChannel.id, false);
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
+  function handleFav(ch: ChannelItem) {
+    onToggleFavorite({
+      portal_id: portal.id,
+      kind: 'live',
+      item_id: ch.id,
+      title: ch.name,
+      poster: ch.logo,
+      cmd: ch.cmd,
+      category_id: ch.category_id,
+      extra: ch.number,
+    });
+  }
+</script>
+
+<div class="grid h-full min-h-0 grid-cols-12 grid-rows-[minmax(0,1fr)] overflow-hidden">
+  <div
+    class="col-span-3 flex h-full min-h-0 flex-col overflow-hidden border-r border-surface-700/70 bg-surface-900/60"
+    style="contain: content;"
+  >
+    <div class="shrink-0 border-b border-surface-700/70 p-3">
+      <div class="relative">
+        <Search class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
+        <input
+          type="text"
+          bind:value={categoryFilter}
+          placeholder="Filter categories..."
+          class="w-full rounded-lg border border-surface-700 bg-surface-850 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+        />
+      </div>
+    </div>
+
+    <div class="flex-1 h-full min-h-0 overflow-y-auto overscroll-contain p-2 space-y-0.5">
+      {#each filteredCategories as cat (cat.id)}
+        {@const active = !debouncedSearch && cat.id === selectedCategoryId}
+        <button
+          onclick={() => selectCategory(cat.id)}
+          class="flex h-[40px] w-full shrink-0 items-center justify-between rounded-lg px-2.5 text-left text-xs {active
+            ? 'bg-accent-500/20 font-semibold text-accent-300'
+            : 'text-slate-300 hover:bg-surface-800'}"
+        >
+          <span class="truncate pr-2">{cat.title}</span>
+          {#if cat.count !== null}
+            <span
+              class="shrink-0 rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+            >
+              {cat.count}
+            </span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+  </div>
+
+  <div
+    class="col-span-4 flex h-full min-h-0 flex-col overflow-hidden border-r border-surface-700/70 bg-surface-950"
+    style="contain: content;"
+  >
+    <div class="shrink-0 border-b border-surface-700/70 p-3">
+      <div class="relative">
+        <Search class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
+        <input
+          type="text"
+          value={channelSearch}
+          oninput={handleSearchInput}
+          placeholder={debouncedSearch
+            ? `Searching all channels (${totalChannels || loadedCount})...`
+            : `Search all ${totalChannels || loadedCount} channels...`}
+          class="w-full rounded-lg border border-surface-700 bg-surface-850 py-1.5 pl-8 pr-7 text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+        />
+        {#if channelSearch}
+          <button
+            type="button"
+            onclick={clearSearch}
+            title="Clear search"
+            class="absolute right-2 top-2 rounded p-0.5 text-slate-400 hover:text-white"
+          >
+            <X class="h-3.5 w-3.5" />
+          </button>
+        {/if}
+      </div>
+    </div>
+
+    <div class="flex-1 h-full min-h-0 overflow-hidden">
+      <VirtualList
+        bind:this={virtualListRef}
+        totalCount={loadingPage && loadedCount === 0 ? 10 : loadedCount}
+        itemHeight={64}
+        overscan={4}
+        getItem={(idx) => channelSlots[idx]}
+        onRangeChange={handleRangeChange}
+        onNearEnd={loadMore}
+      >
+        {#snippet row(ch, _idx)}
+          {#if ch}
+            {@const isSelected = selectedChannel?.id === ch.id}
+            {@const summary = batchEpg[ch.id]}
+            {@const logoUrl = trackThumbnailUrl(ch.logo)}
+            <div
+              role="button"
+              tabindex="0"
+              onclick={() => selectChannel(ch)}
+              onmouseenter={() => scheduleHoverEpg(ch)}
+              ondblclick={() => handlePlayChannel(ch)}
+              onkeydown={(e) => e.key === 'Enter' && selectChannel(ch)}
+              class="flex h-[64px] shrink-0 cursor-pointer items-center gap-2.5 border-b border-surface-800/70 px-3 {isSelected
+                ? 'bg-accent-500/15'
+                : 'hover:bg-surface-900'}"
+            >
+              <span class="w-8 shrink-0 font-mono text-[11px] text-slate-500">
+                {ch.number}
+              </span>
+
+              <div
+                class="flex h-10 w-10 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-surface-800"
+              >
+                {#if logoUrl}
+                  <img
+                    src={logoUrl}
+                    alt=""
+                    width="40"
+                    height="40"
+                    loading="lazy"
+                    decoding="async"
+                    referrerpolicy="no-referrer"
+                    class="h-10 w-10 object-contain p-1"
+                    onerror={(e) => {
+                      markImageFailed(ch.logo);
+                      (e.currentTarget as HTMLImageElement).style.display = 'none';
+                    }}
+                  />
+                {:else}
+                  <Tv class="h-4 w-4 text-slate-500" />
+                {/if}
+              </div>
+
+              <div class="min-w-0 flex-1">
+                <div class="truncate line-clamp-1 text-xs font-semibold text-slate-100">{ch.name}</div>
+                {#if summary?.now_playing}
+                  <div class="truncate line-clamp-1 text-[11px] text-slate-400">
+                    {summary.now_playing.title}
+                  </div>
+                  <div class="mt-1 h-1 w-full overflow-hidden rounded-full bg-surface-800">
+                    <div
+                      class="h-full bg-accent-500"
+                      style="width: {computeEpgProgress(summary.now_playing, nowTick)}%"
+                    ></div>
+                  </div>
+                {:else}
+                  <div class="truncate line-clamp-1 text-[11px] text-slate-600">Select for EPG</div>
+                {/if}
+              </div>
+
+              <button
+                onclick={(e) => {
+                  e.stopPropagation();
+                  handlePlayChannel(ch, true);
+                }}
+                title="Play in VLC"
+                class="shrink-0 rounded-lg p-1.5 text-slate-400 hover:bg-accent-500 hover:text-white"
+              >
+                <Play class="h-3.5 w-3.5" />
+              </button>
+            </div>
+          {:else}
+            <div class="flex h-[64px] shrink-0 items-center gap-3 border-b border-surface-800/50 px-3">
+              <div class="h-4 w-8 rounded bg-surface-800"></div>
+              <div class="h-10 w-10 rounded-lg bg-surface-800"></div>
+              <div class="flex-1 space-y-1.5">
+                <div class="h-3 w-32 rounded bg-surface-800"></div>
+                <div class="h-2.5 w-24 rounded bg-surface-800"></div>
+              </div>
+            </div>
+          {/if}
+        {/snippet}
+      </VirtualList>
+    </div>
+  </div>
+
+  <div class="col-span-5 flex h-full min-h-0 flex-col overflow-y-auto overscroll-contain bg-surface-900/40 p-4 space-y-4">
+    <div
+      class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-surface-700/80 bg-surface-900 px-3.5 py-2.5"
+    >
+      <div class="flex items-center gap-2 text-xs text-slate-300">
+        <Clock class="h-4 w-4 text-accent-400" />
+        <span class="font-medium">EPG Time-Shift:</span>
+        <span class="rounded bg-surface-800 px-2 py-0.5 font-mono font-semibold text-accent-300">
+          {formatOffsetLabel(portal.epg_offset_minutes)}
+        </span>
+      </div>
+
+      <div class="flex items-center gap-1">
+        <button
+          onclick={() => adjustEpgOffset(-60)}
+          title="Shift EPG -1 hour"
+          class="flex items-center gap-0.5 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50"
+        >
+          <Minus class="h-3 w-3" /> 1h
+        </button>
+        <button
+          onclick={() => adjustEpgOffset(-30)}
+          title="Shift EPG -30 min"
+          class="rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50"
+        >
+          -30m
+        </button>
+        <button
+          onclick={() => adjustEpgOffset(30)}
+          title="Shift EPG +30 min"
+          class="rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50"
+        >
+          +30m
+        </button>
+        <button
+          onclick={() => adjustEpgOffset(60)}
+          title="Shift EPG +1 hour"
+          class="flex items-center gap-0.5 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50"
+        >
+          <Plus class="h-3 w-3" /> 1h
+        </button>
+      </div>
+    </div>
+
+    <MiniPlayer
+      bind:this={miniPlayerRef}
+      streamUrl={miniPlayerStreamUrl}
+      title={miniPlayerTitle}
+      onOpenInVlc={() => selectedChannel && handlePlayChannel(selectedChannel, true)}
+      onClose={() => (miniPlayerStreamUrl = null)}
+    />
+
+    {#if selectedChannel}
+      {@const detailLogo = trackThumbnailUrl(selectedChannel.logo)}
+      <div class="rounded-xl border border-surface-700/80 bg-surface-900 p-4">
+        <div class="flex items-start justify-between gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            {#if detailLogo}
+              <img
+                src={detailLogo}
+                alt=""
+                width="48"
+                height="48"
+                loading="lazy"
+                decoding="async"
+                referrerpolicy="no-referrer"
+                class="h-12 w-12 shrink-0 rounded-xl bg-surface-800 object-contain p-1.5"
+                onerror={(e) => {
+                  markImageFailed(selectedChannel?.logo);
+                  (e.currentTarget as HTMLImageElement).style.display = 'none';
+                }}
+              />
+            {/if}
+            <div class="min-w-0">
+              <div class="text-xs font-mono text-accent-400">
+                Channel {selectedChannel.number}
+              </div>
+              <h3 class="truncate text-base font-bold text-white">{selectedChannel.name}</h3>
+            </div>
+          </div>
+
+          <button
+            onclick={() => selectedChannel && handleFav(selectedChannel)}
+            title="Toggle Favorite"
+            class="rounded-xl border border-surface-700 p-2 {favoriteIds.has(selectedChannel.id)
+              ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
+              : 'text-slate-400 hover:text-white'}"
+          >
+            <Star class="h-4 w-4" />
+          </button>
+        </div>
+
+        <div class="mt-4 flex flex-wrap gap-2">
+          <button
+            onclick={() => selectedChannel && handlePlayChannel(selectedChannel, true)}
+            disabled={playbackBusy}
+            class="flex items-center gap-1.5 rounded-xl bg-accent-500 px-4 py-2 text-xs font-semibold text-white hover:bg-accent-400 disabled:opacity-50"
+          >
+            <ExternalLink class="h-3.5 w-3.5" /> Play in VLC
+          </button>
+          <button
+            onclick={() => selectedChannel && handleCopyStreamUrl(selectedChannel)}
+            disabled={copyingUrl || playbackBusy}
+            title="Resolve create_link and copy sanitized stream URL"
+            class="flex items-center gap-1.5 rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
+          >
+            <Copy class="h-3.5 w-3.5" /> {copyingUrl ? 'Resolving...' : 'Copy Stream URL'}
+          </button>
+          <button
+            onclick={() => selectedChannel && handlePlayChannel(selectedChannel, false)}
+            disabled={playbackBusy}
+            class="flex items-center gap-1.5 rounded-xl border border-surface-700 bg-surface-850 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
+          >
+            <Play class="h-3.5 w-3.5" /> Built-in Player
+          </button>
+          <button
+            onclick={async () => {
+              if (!selectedChannel) return;
+              loadingEpg = true;
+              try {
+                selectedEpg = await api.getChannelEpg(selectedChannel.id, true);
+              } finally {
+                loadingEpg = false;
+              }
+            }}
+            title="Refresh EPG"
+            class="ml-auto rounded-xl border border-surface-700 p-2 text-slate-400 hover:text-white"
+          >
+            <RefreshCw class="h-3.5 w-3.5 {loadingEpg ? 'animate-spin' : ''}" />
+          </button>
+        </div>
+      </div>
+
+      <div class="flex-1 rounded-xl border border-surface-700/80 bg-surface-900 p-4">
+        <h4 class="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
+          Program Guide
+        </h4>
+
+        {#if selectedEpg?.now_playing}
+          {@const now = selectedEpg.now_playing}
+          <div class="mb-4 rounded-xl border border-accent-500/40 bg-accent-500/10 p-3.5">
+            <div class="flex items-center justify-between text-[11px] font-semibold text-accent-300">
+              <span>NOW PLAYING</span>
+              <span class="font-mono">{now.start_formatted} – {now.end_formatted}</span>
+            </div>
+            <div class="mt-1 text-sm font-bold text-white">{now.title}</div>
+            {#if now.description}
+              <p class="mt-1.5 line-clamp-3 text-xs leading-relaxed text-slate-300">
+                {now.description}
+              </p>
+            {/if}
+            <div class="mt-2.5 h-1.5 w-full overflow-hidden rounded-full bg-surface-800">
+              <div
+                class="h-full bg-accent-500"
+                style="width: {computeEpgProgress(now, nowTick)}%"
+              ></div>
+            </div>
+          </div>
+        {/if}
+
+        {#if selectedEpg && selectedEpg.up_next.length > 0}
+          <div class="space-y-2">
+            <div class="text-[11px] font-semibold uppercase tracking-wider text-slate-500">
+              Up Next
+            </div>
+            {#each selectedEpg.up_next as prog (prog.id)}
+              <div
+                class="flex items-start justify-between gap-3 rounded-lg border border-surface-800 bg-surface-850/70 px-3 py-2"
+              >
+                <div class="min-w-0">
+                  <div class="truncate text-xs font-medium text-slate-100">{prog.title}</div>
+                  {#if prog.description}
+                    <div class="truncate text-[11px] text-slate-500">{prog.description}</div>
+                  {/if}
+                </div>
+                <span class="shrink-0 font-mono text-[11px] text-slate-400">
+                  {prog.start_formatted}
+                </span>
+              </div>
+            {/each}
+          </div>
+        {:else if !selectedEpg?.now_playing}
+          <p class="text-xs text-slate-500">
+            No EPG schedule available for this channel.
+          </p>
+        {/if}
+      </div>
+    {/if}
+  </div>
+</div>
