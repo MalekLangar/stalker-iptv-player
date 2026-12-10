@@ -26,9 +26,7 @@ A lightweight, **100% free and open-source** desktop IPTV client built for **Sta
 ### Download Pre-Built Installers
 1. Go to the [**Releases**](https://github.com/MalekLangar/stalker-pulse/releases) page.
 2. Download the installer for your operating system:
-   - **Windows:** `.msi` or `-setup.exe`
-   - **macOS:** `.dmg`
-   - **Linux:** `.AppImage` or `.deb`
+   - **Windows:** `-setup.exe`
 3. Install [**VLC**](https://www.videolan.org/) or [**mpv**](https://mpv.io/) on your system for external stream playback.
 
 ---
