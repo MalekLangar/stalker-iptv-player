@@ -2,10 +2,10 @@
 
 # Stalker Pulse
 
-**A fast, modern, open-source IPTV desktop client built with Tauri v2, Rust, and Svelte 5.**
+**A fast, modern desktop IPTV client built with Tauri v2, Rust, and Svelte 5.**
 
-[![Latest Release](https://img.shields.io/github/v/release/MalekLangar/stalker-pulse?style=flat-square&color=blue)](https://github.com/MalekLangar/stalker-pulse/releases/latest)
-[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/MalekLangar/stalker-pulse/releases/latest)
+[![Latest Release](https://img.shields.io/github/v/release/MalekLangar/stalker-iptv-player?style=flat-square&color=blue)](https://github.com/MalekLangar/stalker-iptv-player/releases/latest)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/MalekLangar/stalker-iptv-player/releases/latest)
 [![Built with Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri)](https://v2.tauri.app/)
 [![Svelte 5](https://img.shields.io/badge/Svelte-5-FF3E00?style=flat-square&logo=svelte)](https://svelte.dev/)
 [![Rust](https://img.shields.io/badge/Rust-Backend-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
@@ -16,7 +16,7 @@
 
 ## Overview
 
-**Stalker Pulse** is a lightweight, zero-paywall desktop IPTV player designed for speed, reliability, and power-user control. Powered by a local Rust stream relay and a reactive Svelte 5 interface, it seamlessly connects to **Stalker / Ministra portals**, **Xtream Codes APIs**, and **M3U / M3U8 playlists** while offloading video decoding to hardware-accelerated external players like **VLC** and **mpv**.
+**Stalker Pulse** is a lightweight desktop IPTV player designed for speed, reliability, and power-user control. Powered by a local Rust stream relay and a reactive Svelte 5 interface, it seamlessly connects to **Stalker / Ministra portals**, **Xtream Codes APIs**, and **M3U / M3U8 playlists** with support for both built-in playback and hardware-accelerated external players like **VLC** and **mpv**.
 
 ---
 
@@ -25,11 +25,11 @@
 ### Multi-Source & Content Browsing
 * **Multi-Provider Support:** Add, manage, and switch effortlessly between **Stalker / Ministra** portals (MAC authentication), **Xtream Codes API** accounts, and remote or local **M3U / M3U8** playlists.
 * **Live TV, VOD & Series:** Browse categorized live channels, movies, and multi-season TV series with instant search and filtering.
-* **EPG & Catch-Up / TV Archive:** View live Electronic Program Guide schedules and replay previously aired programs directly from the guide on supported Stalker and Xtream channels.
+* **EPG, Time-Shift & Catch-Up:** View live Electronic Program Guide schedules, adjust EPG time offsets (`-1h` to `+1h`), and replay previously aired programs directly from the guide on supported Stalker and Xtream channels.
 
 ### Playback, DVR & Progress Tracking
-* **Local Rust Stream Relay:** Proxies streams locally over `127.0.0.1` to inject required portal authentication headers, cookies, and tokens transparently for external players.
-* **External Player Integration:** Launch streams with one click in **VLC** or **mpv** for smooth hardware-accelerated playback.
+* **Local Rust Stream Relay:** Proxies streams locally over `127.0.0.1` to inject required portal authentication headers, cookies, and tokens transparently.
+* **Built-In & External Player Support:** Watch streams inside the built-in player or launch them with one click in **VLC** or **mpv** for hardware-accelerated decoding.
 * **One-Click DVR Recording:** Record live TV broadcasts directly to `.ts` files through the Rust relay with a live duration timer, real-time file size counter, and a built-in **Recordings Manager**.
 * **Continue Watching & Episode Tracking:** Automatically track playback progress on VOD movies and Series episodes, display watched badges, and jump straight to the next episode.
 
@@ -43,14 +43,14 @@
 ## Installation
 
 ### 1. Download Stalker Pulse
-1. Go to the [Releases](https://github.com/MalekLangar/stalker-iptv-player/releases) page.
-2. Under the latest version, download the Windows installer (`StalkerPulse_1.1.0_x64_en-US.msi`).
+1. Go to the [Latest Release](https://github.com/MalekLangar/stalker-iptv-player/releases/latest) page.
+2. Download the Windows installer (`StalkerPulse_1.1.0_x64_en-US.msi`).
 3. Run the `.msi` installer to install Stalker Pulse.
 
-> **Windows SmartScreen Notice:** Because this open-source release is not signed with a commercial EV code-signing certificate, Windows SmartScreen may display an *"Unknown publisher"* prompt. Click **More info → Run anyway** to proceed.
+> **Windows SmartScreen Notice:** Because this release is not signed with a commercial EV code-signing certificate, Windows SmartScreen may display an *"Unknown publisher"* prompt. Click **More info → Run anyway** to proceed.
 
-### 2. Install an External Media Player
-Stalker Pulse uses external desktop players for reliable codec and hardware decoding support. Ensure at least one of the following is installed:
+### 2. Install an External Media Player *(Optional)*
+Stalker Pulse includes a built-in player and also supports external desktop players for broader codec and hardware decoding support:
 * [VLC Media Player](https://www.videolan.org/) *(Recommended)*
 * [mpv](https://mpv.io/)
 
@@ -68,7 +68,7 @@ Stalker Pulse uses external desktop players for reliable codec and hardware deco
                                                             │ Local Stream URL
                                                             ▼
                                              ┌───────────────────────────────┐
-                                             │      VLC / mpv Player         │
+                                             │  Built-in Player / VLC / mpv  │
                                              └───────────────────────────────┘
 ```
 
@@ -87,8 +87,8 @@ Stalker Pulse uses external desktop players for reliable codec and hardware deco
 ### Development & Production Build
 ```bash
 # Clone the repository
-git clone [https://github.com/MalekLangar/stalker-pulse.git](https://github.com/MalekLangar/stalker-pulse.git)
-cd stalker-pulse
+git clone [https://github.com/MalekLangar/stalker-iptv-player.git](https://github.com/MalekLangar/stalker-iptv-player.git)
+cd stalker-iptv-player
 
 # Install frontend dependencies
 npm install
