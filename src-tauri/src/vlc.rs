@@ -56,6 +56,46 @@ pub fn detect_vlc_executable() -> Option<String> {
         .map(|p: PathBuf| p.to_string_lossy().to_string())
 }
 
+pub fn detect_mpv_executable() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        let candidates = [
+            r"C:\Program Files\mpv\mpv.exe",
+            r"C:\Program Files (x86)\mpv\mpv.exe",
+            r"C:\mpv\mpv.exe",
+        ];
+        for path in candidates {
+            if Path::new(path).exists() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = [
+            "/Applications/mpv.app/Contents/MacOS/mpv",
+            "/opt/homebrew/bin/mpv",
+            "/usr/local/bin/mpv",
+        ];
+        for path in candidates {
+            if Path::new(path).exists() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        for path in ["/usr/bin/mpv", "/usr/local/bin/mpv"] {
+            if Path::new(path).exists() {
+                return Some(path.to_string());
+            }
+        }
+    }
+    which::which("mpv")
+        .ok()
+        .map(|p: PathBuf| p.to_string_lossy().to_string())
+}
+
 pub fn resolve_vlc_path(custom_path: Option<&str>) -> Option<String> {
     if let Some(custom) = custom_path {
         let trimmed = custom.trim();

@@ -1,10 +1,12 @@
 pub mod commands;
+pub mod m3u;
 pub mod models;
 pub mod proxy;
 pub mod stalker;
 pub mod state;
 pub mod storage;
 pub mod vlc;
+pub mod xtream;
 
 use proxy::start_streaming_proxy;
 use state::AppState;
@@ -15,6 +17,9 @@ use tauri::Manager;
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_updater::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_dialog::init())
         .setup(|app| {
             let app_data_dir = app
                 .path()
@@ -22,6 +27,13 @@ pub fn run() {
                 .expect("Failed to resolve Tauri app_data_dir");
             let store_path = app_data_dir.join("stalker_pulse_store.json");
             let initial_store = load_store(&store_path);
+
+            let default_recordings_dir = app
+                .path()
+                .video_dir()
+                .or_else(|_| app.path().download_dir())
+                .unwrap_or_else(|_| app_data_dir.clone())
+                .join("StalkerPulse");
 
             let http_client = reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
@@ -43,8 +55,14 @@ pub fn run() {
             let (proxy_port, state_sender) = tauri::async_runtime::block_on(start_streaming_proxy())
                 .expect("Failed to start local streaming proxy");
 
-            let shared_state =
-                AppState::new(http_client, stream_client, store_path, initial_store, proxy_port);
+            let shared_state = AppState::new(
+                http_client,
+                stream_client,
+                store_path,
+                default_recordings_dir,
+                initial_store,
+                proxy_port,
+            );
             let _ = state_sender.send(shared_state.clone());
 
             app.manage(shared_state);
@@ -75,6 +93,25 @@ pub fn run() {
             commands::toggle_favorite,
             commands::update_app_settings,
             commands::check_vlc_status,
+            commands::run_portal_diagnostics,
+            commands::start_recording,
+            commands::stop_recording,
+            commands::list_recordings,
+            commands::delete_recording,
+            commands::open_recordings_folder,
+            commands::play_recording,
+            commands::resolve_catchup_stream,
+            commands::get_favorites,
+            commands::get_category_prefs,
+            commands::save_category_prefs,
+            commands::has_parental_pin,
+            commands::set_parental_pin,
+            commands::verify_parental_pin,
+            commands::clear_parental_pin,
+            commands::get_watch_progress,
+            commands::upsert_watch_progress,
+            commands::remove_watch_progress,
+            commands::toggle_watched_status,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running StalkerPulse application");

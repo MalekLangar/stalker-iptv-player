@@ -1,14 +1,18 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv } from 'lucide-svelte';
+  import { getVersion } from '@tauri-apps/api/app';
+  import { check, type Update } from '@tauri-apps/plugin-updater';
+  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download } from 'lucide-svelte';
   import { api, formatOffsetLabel } from '../api';
   import type { AppSettings, PortalProfile, VlcStatus } from '../types';
+  import PinModal from './PinModal.svelte';
 
   interface Props {
     settings: AppSettings;
     activePortal: PortalProfile | null;
     onSettingsUpdated: (s: AppSettings) => void;
     onOffsetUpdated: (mins: number) => void;
+    onUpdateAvailable?: (update: Update) => void;
     onNotify: (msg: string, isError?: boolean) => void;
   }
 
@@ -17,18 +21,48 @@
     activePortal,
     onSettingsUpdated,
     onOffsetUpdated,
+    onUpdateAvailable,
     onNotify,
   }: Props = $props();
 
   let defaultToVlc = $state(settings.default_to_vlc);
   let proxyVlcStreams = $state(settings.proxy_vlc_streams ?? true);
   let vlcCustomPath = $state(settings.vlc_custom_path ?? '');
+  let recordingsDir = $state(settings.recordings_dir ?? '');
   let vlcStatus: VlcStatus | null = $state(null);
+  let pinEnabled = $state(false);
+  let pinModalOpen = $state(false);
+  let pinModalMode: 'set' | 'clear' = $state('set');
+  let appVersion = $state('1.0.0');
+  let checkingUpdates = $state(false);
   let saving = $state(false);
 
   onMount(async () => {
-    vlcStatus = await api.checkVlcStatus();
+    const [vlc, hasPin, ver] = await Promise.all([
+      api.checkVlcStatus(),
+      api.hasParentalPin(),
+      getVersion().catch(() => '1.0.0'),
+    ]);
+    vlcStatus = vlc;
+    pinEnabled = hasPin;
+    appVersion = ver;
   });
+
+  async function checkForUpdates() {
+    checkingUpdates = true;
+    try {
+      const upd = await check();
+      if (upd) {
+        onUpdateAvailable?.(upd);
+      } else {
+        onNotify(`StalkerPulse v${appVersion} is up to date.`);
+      }
+    } catch (err) {
+      onNotify(`Update check unavailable: ${err}`, true);
+    } finally {
+      checkingUpdates = false;
+    }
+  }
 
   async function saveSettings() {
     saving = true;
@@ -38,6 +72,7 @@
         vlc_custom_path: vlcCustomPath.trim() ? vlcCustomPath.trim() : null,
         auto_refresh_epg_secs: settings.auto_refresh_epg_secs,
         proxy_vlc_streams: proxyVlcStreams,
+        recordings_dir: recordingsDir.trim() ? recordingsDir.trim() : null,
       });
       onSettingsUpdated(updated);
       vlcStatus = await api.checkVlcStatus();
@@ -141,6 +176,19 @@
         {/if}
       </div>
 
+      <div>
+        <label for="rec-dir" class="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-300">
+          <Disc class="h-3.5 w-3.5 text-rose-400" /> DVR Recordings Directory (Optional)
+        </label>
+        <input
+          id="rec-dir"
+          type="text"
+          bind:value={recordingsDir}
+          placeholder="Default: OS Videos/StalkerPulse"
+          class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+        />
+      </div>
+
       <div class="flex justify-end">
         <button
           onclick={saveSettings}
@@ -183,5 +231,96 @@
         </div>
       </section>
     {/if}
+
+    <section class="rounded-2xl border border-surface-700 bg-surface-900 p-5 space-y-3">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <Lock class="h-4 w-4 text-amber-400" />
+          <div>
+            <h2 class="text-sm font-bold text-white">Parental PIN Lock</h2>
+            <p class="text-[11px] text-slate-400">
+              Require a 4-digit PIN before opening adult or PIN-protected categories.
+            </p>
+          </div>
+        </div>
+        <span
+          class="rounded-full px-2.5 py-0.5 text-[11px] font-medium {pinEnabled
+            ? 'bg-emerald-500/15 text-emerald-300'
+            : 'bg-surface-800 text-slate-400'}"
+        >
+          {pinEnabled ? 'PIN Enabled' : 'Disabled'}
+        </span>
+      </div>
+
+      <div class="flex items-center gap-2">
+        <button
+          type="button"
+          onclick={() => {
+            pinModalMode = 'set';
+            pinModalOpen = true;
+          }}
+          class="rounded-xl bg-accent-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-accent-400"
+        >
+          {pinEnabled ? 'Change 4-Digit PIN' : 'Set 4-Digit PIN'}
+        </button>
+        {#if pinEnabled}
+          <button
+            type="button"
+            onclick={() => {
+              pinModalMode = 'clear';
+              pinModalOpen = true;
+            }}
+            class="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs font-semibold text-rose-200 hover:bg-rose-500/20"
+          >
+            Remove PIN
+          </button>
+        {/if}
+      </div>
+    </section>
+
+    <section class="rounded-2xl border border-surface-700 bg-surface-900 p-5 space-y-3">
+      <div class="flex items-center justify-between">
+        <div class="flex items-center gap-2">
+          <Download class="h-4 w-4 text-accent-400" />
+          <div>
+            <h2 class="text-sm font-bold text-white">App Updates</h2>
+            <p class="text-[11px] text-slate-400">
+              Current version: <span class="font-mono text-slate-200">v{appVersion}</span>
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          onclick={checkForUpdates}
+          disabled={checkingUpdates}
+          class="flex items-center gap-1.5 rounded-xl border border-surface-700 bg-surface-850 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:text-white disabled:opacity-50"
+        >
+          <RefreshCw class="h-3.5 w-3.5 {checkingUpdates ? 'animate-spin' : ''}" />
+          {checkingUpdates ? 'Checking...' : 'Check for Updates'}
+        </button>
+      </div>
+    </section>
   </div>
 </div>
+
+<PinModal
+  open={pinModalOpen}
+  mode={pinModalMode}
+  title={pinModalMode === 'set' ? 'Set Parental PIN' : 'Remove Parental PIN'}
+  onClose={() => (pinModalOpen = false)}
+  onSubmit={async (pin) => {
+    if (pinModalMode === 'set') {
+      await api.setParentalPin(pin);
+      pinEnabled = true;
+      onNotify('Parental PIN enabled');
+      return true;
+    } else {
+      const ok = await api.clearParentalPin(pin);
+      if (ok) {
+        pinEnabled = false;
+        onNotify('Parental PIN removed');
+      }
+      return ok;
+    }
+  }}
+/>

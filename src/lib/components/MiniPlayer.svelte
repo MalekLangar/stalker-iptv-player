@@ -7,9 +7,11 @@
     title: string;
     onOpenInVlc: () => void;
     onClose: () => void;
+    onProgress?: (positionSecs: number, durationSecs: number) => void;
   }
 
-  let { streamUrl, title, onOpenInVlc, onClose }: Props = $props();
+  let { streamUrl, title, onOpenInVlc, onClose, onProgress }: Props = $props();
+  let lastProgressSent = 0;
 
   let videoEl: HTMLVideoElement | undefined = $state();
   let playerError: string | null = $state(null);
@@ -183,7 +185,24 @@
 
     <div class="relative aspect-video w-full bg-black" style="transform: translateZ(0);">
       <!-- svelte-ignore a11y_media_has_caption -->
-      <video bind:this={videoEl} controls playsinline class="h-full w-full object-contain" style="transform: translateZ(0);"></video>
+      <video
+        bind:this={videoEl}
+        controls
+        playsinline
+        ontimeupdate={() => {
+          if (!onProgress || !videoEl) return;
+          const now = Date.now();
+          if (now - lastProgressSent < 5000) return;
+          const dur = Number.isFinite(videoEl.duration) ? Math.floor(videoEl.duration) : 0;
+          const pos = Math.floor(videoEl.currentTime || 0);
+          if (pos > 0) {
+            lastProgressSent = now;
+            onProgress(pos, dur);
+          }
+        }}
+        class="h-full w-full object-contain"
+        style="transform: translateZ(0);"
+      ></video>
 
       {#if playerError}
         <div

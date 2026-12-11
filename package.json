@@ -11,6 +11,9 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.2.0",
+    "@tauri-apps/plugin-dialog": "^2.9.0",
+    "@tauri-apps/plugin-process": "^2.4.0",
+    "@tauri-apps/plugin-updater": "^2.14.1",
     "hls.js": "^1.5.18",
     "lucide-svelte": "^0.474.0",
     "mpegts.js": "^1.7.3"

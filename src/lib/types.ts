@@ -1,9 +1,17 @@
+export type ProviderType = 'stalker' | 'xtream' | 'm3u';
+
 export interface AccountStatus {
   valid: boolean;
   status_label: string;
   expires_at: string | null;
   tariff_plan: string | null;
   resolved_endpoint: string;
+  max_connections?: string | null;
+  active_connections?: string | null;
+  timezone?: string | null;
+  channel_count?: number | null;
+  group_count?: number | null;
+  http_status?: number | null;
 }
 
 export interface ConnectionDiagnostic {
@@ -21,8 +29,13 @@ export interface ConnectionDiagnostic {
 export interface PortalProfile {
   id: string;
   name: string;
+  provider_type?: ProviderType;
   portal_url: string;
   mac_address: string;
+  username?: string | null;
+  password?: string | null;
+  m3u_source?: string | null;
+  xmltv_url?: string | null;
   epg_offset_minutes: number;
   stb_model: string | null;
   sn: string | null;
@@ -38,6 +51,19 @@ export interface AppSettings {
   vlc_custom_path: string | null;
   auto_refresh_epg_secs: number;
   proxy_vlc_streams: boolean;
+  recordings_dir?: string | null;
+}
+
+export interface RecordingEntry {
+  id: string;
+  portal_id: string;
+  channel_name: string;
+  file_path: string;
+  started_at: number;
+  ended_at: number | null;
+  duration_secs: number;
+  bytes_written: number;
+  is_recording: boolean;
 }
 
 export interface FavoriteItem {
@@ -60,12 +86,40 @@ export interface WatchHistoryItem {
   watched_at: number;
 }
 
+export interface CategoryPref {
+  portal_id: string;
+  section: 'live' | 'vod' | 'series';
+  category_id: string;
+  hidden: boolean;
+  sort_order: number;
+  pin_protected: boolean;
+}
+
+export interface WatchProgressEntry {
+  portal_id: string;
+  item_id: string;
+  media_type: 'vod' | 'episode';
+  series_id?: string | null;
+  season_num?: number | null;
+  episode_num?: number | null;
+  title: string;
+  poster?: string | null;
+  cmd: string;
+  position_secs: number;
+  duration_secs: number;
+  completed: boolean;
+  updated_at: number;
+}
+
 export interface PersistedStore {
   portals: PortalProfile[];
   active_portal_id: string | null;
   settings: AppSettings;
   favorites: FavoriteItem[];
   history: WatchHistoryItem[];
+  recordings?: RecordingEntry[];
+  category_prefs?: CategoryPref[];
+  watch_progress?: WatchProgressEntry[];
 }
 
 export interface CategoryItem {
@@ -82,6 +136,7 @@ export interface ChannelItem {
   category_id: string;
   cmd: string;
   has_archive: boolean;
+  archive_duration_hours?: number | null;
 }
 
 export interface PagedChannelResponse {
@@ -171,6 +226,21 @@ export interface VlcStatus {
   detected_path: string | null;
   active_path: string | null;
   available: boolean;
+}
+
+export interface DiagnosticCheck {
+  name: string;
+  passed: boolean;
+  detail: string;
+  latency_ms: number | null;
+}
+
+export interface PortalDiagnosticsReport {
+  portal_name: string;
+  provider_type: ProviderType;
+  latency_ms: number | null;
+  checks: DiagnosticCheck[];
+  account_info: AccountStatus | null;
 }
 
 export type ActiveTab = 'live' | 'vod' | 'series' | 'favorites' | 'settings';

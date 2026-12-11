@@ -13,7 +13,7 @@
     Terminal,
   } from 'lucide-svelte';
   import { api, formatOffsetLabel } from '../api';
-  import type { ConnectionDiagnostic, PortalProfile } from '../types';
+  import type { ConnectionDiagnostic, PortalProfile, ProviderType } from '../types';
 
   interface Props {
     open: boolean;
@@ -38,9 +38,14 @@
   }: Props = $props();
 
   let editingId: string | null = $state(null);
+  let providerType: ProviderType = $state('stalker');
   let name = $state('');
   let portalUrl = $state('');
   let macAddress = $state('00:1A:79:');
+  let username = $state('');
+  let password = $state('');
+  let m3uSource = $state('');
+  let xmltvUrl = $state('');
   let epgOffsetMinutes = $state(0);
 
   let showAdvancedStb = $state(false);
@@ -64,9 +69,14 @@
 
   function startNew() {
     editingId = null;
+    providerType = 'stalker';
     name = '';
     portalUrl = '';
     macAddress = '00:1A:79:';
+    username = '';
+    password = '';
+    m3uSource = '';
+    xmltvUrl = '';
     epgOffsetMinutes = 0;
     stbModel = 'MAG250';
     sn = '';
@@ -79,9 +89,14 @@
 
   function startEdit(p: PortalProfile) {
     editingId = p.id;
+    providerType = p.provider_type ?? 'stalker';
     name = p.name;
     portalUrl = p.portal_url;
-    macAddress = p.mac_address;
+    macAddress = p.mac_address || '00:1A:79:';
+    username = p.username ?? '';
+    password = p.password ?? '';
+    m3uSource = p.m3u_source ?? p.portal_url;
+    xmltvUrl = p.xmltv_url ?? '';
     epgOffsetMinutes = p.epg_offset_minutes;
     stbModel = p.stb_model ?? 'MAG250';
     sn = p.sn ?? '';
@@ -105,13 +120,25 @@
     e.preventDefault();
     formError = null;
 
-    if (!portalUrl.trim()) {
-      formError = 'Enter a valid Stalker / Ministra portal URL.';
-      return;
-    }
-    if (!MAC_REGEX.test(macAddress.trim())) {
-      formError = 'MAC address must match XX:XX:XX:XX:XX:XX (hexadecimal).';
-      return;
+    if (providerType === 'stalker') {
+      if (!portalUrl.trim()) {
+        formError = 'Enter a valid Stalker / Ministra portal URL.';
+        return;
+      }
+      if (!MAC_REGEX.test(macAddress.trim())) {
+        formError = 'MAC address must match XX:XX:XX:XX:XX:XX (hexadecimal).';
+        return;
+      }
+    } else if (providerType === 'xtream') {
+      if (!portalUrl.trim() || !username.trim() || !password.trim()) {
+        formError = 'Server URL, Username, and Password are required for Xtream Codes.';
+        return;
+      }
+    } else if (providerType === 'm3u') {
+      if (!m3uSource.trim()) {
+        formError = 'Enter an M3U/M3U8 URL or local file path.';
+        return;
+      }
     }
 
     saving = true;
@@ -119,8 +146,13 @@
       const saved = await api.savePortalProfile({
         id: editingId,
         name,
-        portalUrl,
-        macAddress,
+        providerType,
+        portalUrl: providerType === 'm3u' ? m3uSource : portalUrl,
+        macAddress: providerType === 'stalker' ? macAddress : '',
+        username: providerType === 'xtream' ? username : null,
+        password: providerType === 'xtream' ? password : null,
+        m3uSource: providerType === 'm3u' ? m3uSource : null,
+        xmltvUrl: providerType === 'm3u' ? xmltvUrl : null,
         epgOffsetMinutes,
         stbModel,
         sn,
@@ -314,12 +346,21 @@
                         {portal.portal_url}
                       </p>
                       <div class="mt-1.5 flex flex-wrap items-center gap-2 text-[11px] text-slate-400">
-                        <span class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-slate-200">
-                          {portal.mac_address}
+                        <span class="rounded bg-accent-500/20 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-accent-300">
+                          {portal.provider_type === 'xtream' ? 'Xtream' : portal.provider_type === 'm3u' ? 'M3U' : 'Stalker'}
                         </span>
-                        <span class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-slate-300">
-                          {portal.stb_model ?? 'MAG250'}
-                        </span>
+                        {#if (portal.provider_type ?? 'stalker') === 'stalker'}
+                          <span class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-slate-200">
+                            {portal.mac_address}
+                          </span>
+                          <span class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-slate-300">
+                            {portal.stb_model ?? 'MAG250'}
+                          </span>
+                        {:else if portal.provider_type === 'xtream' && portal.username}
+                          <span class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-slate-200">
+                            {portal.username}
+                          </span>
+                        {/if}
                         <span>EPG {formatOffsetLabel(portal.epg_offset_minutes)}</span>
                         {#if portal.account_info?.expires_at}
                           <span class="text-emerald-400">
@@ -382,6 +423,39 @@
           {/if}
 
           <div>
+            <span class="mb-1.5 block text-xs font-medium text-slate-300">Source Type</span>
+            <div class="grid grid-cols-3 gap-1.5 rounded-xl border border-surface-700 bg-surface-850 p-1">
+              <button
+                type="button"
+                onclick={() => (providerType = 'stalker')}
+                class="rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors {providerType === 'stalker'
+                  ? 'bg-accent-500 text-white'
+                  : 'text-slate-400 hover:text-white'}"
+              >
+                Stalker / Ministra
+              </button>
+              <button
+                type="button"
+                onclick={() => (providerType = 'xtream')}
+                class="rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors {providerType === 'xtream'
+                  ? 'bg-accent-500 text-white'
+                  : 'text-slate-400 hover:text-white'}"
+              >
+                Xtream Codes
+              </button>
+              <button
+                type="button"
+                onclick={() => (providerType = 'm3u')}
+                class="rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors {providerType === 'm3u'
+                  ? 'bg-accent-500 text-white'
+                  : 'text-slate-400 hover:text-white'}"
+              >
+                M3U Playlist
+              </button>
+            </div>
+          </div>
+
+          <div>
             <label for="p-name" class="mb-1 block text-xs font-medium text-slate-300">
               Profile Name
             </label>
@@ -394,38 +468,110 @@
             />
           </div>
 
-          <div>
-            <label for="p-url" class="mb-1 block text-xs font-medium text-slate-300">
-              Portal URL
-            </label>
-            <input
-              id="p-url"
-              type="text"
-              bind:value={portalUrl}
-              placeholder="http://portal.example.com:8080/c/"
-              required
-              class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
-            />
-            <p class="mt-1 text-[11px] text-slate-500">
-              Tests /portal.php first, then /server/load.php and /stalker_portal/server/load.php.
-            </p>
-          </div>
+          {#if providerType === 'stalker'}
+            <div>
+              <label for="p-url" class="mb-1 block text-xs font-medium text-slate-300">
+                Portal URL
+              </label>
+              <input
+                id="p-url"
+                type="text"
+                bind:value={portalUrl}
+                placeholder="http://portal.example.com:8080/c/"
+                required
+                class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+              />
+              <p class="mt-1 text-[11px] text-slate-500">
+                Tests /portal.php first, then /server/load.php and /stalker_portal/server/load.php.
+              </p>
+            </div>
 
-          <div>
-            <label for="p-mac" class="mb-1 block text-xs font-medium text-slate-300">
-              MAG Device MAC Address
-            </label>
-            <input
-              id="p-mac"
-              type="text"
-              value={macAddress}
-              oninput={handleMacInput}
-              placeholder="00:1A:79:XX:XX:XX"
-              maxlength={17}
-              required
-              class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm uppercase text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
-            />
-          </div>
+            <div>
+              <label for="p-mac" class="mb-1 block text-xs font-medium text-slate-300">
+                MAG Device MAC Address
+              </label>
+              <input
+                id="p-mac"
+                type="text"
+                value={macAddress}
+                oninput={handleMacInput}
+                placeholder="00:1A:79:XX:XX:XX"
+                maxlength={17}
+                required
+                class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm uppercase text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+              />
+            </div>
+          {:else if providerType === 'xtream'}
+            <div>
+              <label for="p-xtream-url" class="mb-1 block text-xs font-medium text-slate-300">
+                Server URL
+              </label>
+              <input
+                id="p-xtream-url"
+                type="text"
+                bind:value={portalUrl}
+                placeholder="http://line.example.com:8080"
+                required
+                class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+              />
+            </div>
+
+            <div class="grid grid-cols-2 gap-3">
+              <div>
+                <label for="p-user" class="mb-1 block text-xs font-medium text-slate-300">
+                  Username
+                </label>
+                <input
+                  id="p-user"
+                  type="text"
+                  bind:value={username}
+                  placeholder="username"
+                  required
+                  class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+                />
+              </div>
+              <div>
+                <label for="p-pass" class="mb-1 block text-xs font-medium text-slate-300">
+                  Password
+                </label>
+                <input
+                  id="p-pass"
+                  type="password"
+                  bind:value={password}
+                  placeholder="password"
+                  required
+                  class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+                />
+              </div>
+            </div>
+          {:else}
+            <div>
+              <label for="p-m3u" class="mb-1 block text-xs font-medium text-slate-300">
+                M3U / M3U8 URL or Local File Path
+              </label>
+              <input
+                id="p-m3u"
+                type="text"
+                bind:value={m3uSource}
+                placeholder="https://example.com/playlist.m3u8 or C:\playlists\tv.m3u"
+                required
+                class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label for="p-xmltv" class="mb-1 block text-xs font-medium text-slate-300">
+                XMLTV EPG URL (Optional)
+              </label>
+              <input
+                id="p-xmltv"
+                type="text"
+                bind:value={xmltvUrl}
+                placeholder="https://example.com/epg.xml"
+                class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+              />
+            </div>
+          {/if}
 
           <div>
             <label for="p-epg" class="mb-1 block text-xs font-medium text-slate-300">
@@ -447,6 +593,7 @@
             </div>
           </div>
 
+          {#if providerType === 'stalker'}
           <!-- Collapsible Advanced STB Settings -->
           <div class="rounded-xl border border-surface-700/80 bg-surface-850/60">
             <button
@@ -534,6 +681,7 @@
               </div>
             {/if}
           </div>
+          {/if}
 
           <div class="flex items-center justify-end gap-2 pt-1">
             {#if editingId}

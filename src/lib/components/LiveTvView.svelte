@@ -12,10 +12,18 @@
     Plus,
     X,
     Copy,
+    Disc,
+    Square,
+    History,
+    SlidersHorizontal,
+    Lock,
+    Unlock,
   } from 'lucide-svelte';
   import {
     api,
+    applyCategoryPrefsFrontend,
     formatOffsetLabel,
+    isCategoryPinProtected,
     markImageFailed,
     pruneRecord,
     pruneSlotMap,
@@ -23,14 +31,18 @@
   } from '../api';
   import type {
     CategoryItem,
+    CategoryPref,
     ChannelEpgSummary,
     ChannelItem,
     EpgProgram,
     FavoriteItem,
     PortalProfile,
+    RecordingEntry,
   } from '../types';
   import VirtualList from './VirtualList.svelte';
   import MiniPlayer from './MiniPlayer.svelte';
+  import CategoryManagerModal from './CategoryManagerModal.svelte';
+  import PinModal from './PinModal.svelte';
 
   interface Props {
     portal: PortalProfile;
@@ -51,6 +63,13 @@
   }: Props = $props();
 
   let categories: CategoryItem[] = $state([]);
+  let categoryPrefs: CategoryPref[] = $state([]);
+  let pinEnabled = $state(false);
+  let pinUnlocked = $state(false);
+  let pendingUnlockCatId: string | null = $state(null);
+  let pinModalOpen = $state(false);
+  let catManagerOpen = $state(false);
+  let favoritesOnly = $state(false);
   let categoryFilter = $state('');
   let selectedCategoryId = $state('*');
   let channelSearch = $state('');
@@ -76,6 +95,9 @@
   let miniPlayerTitle = $state('');
   let playbackBusy = $state(false);
   let copyingUrl = $state(false);
+  let activeRecording: RecordingEntry | null = $state(null);
+  let recBusy = $state(false);
+  let recTimer: ReturnType<typeof setInterval> | null = null;
   let miniPlayerRef: ReturnType<typeof MiniPlayer> | undefined = $state();
   let virtualListRef: ReturnType<typeof VirtualList<ChannelItem>> | undefined = $state();
 
@@ -88,8 +110,10 @@
     nowTick = Math.floor(Date.now() / 1000);
   }, 15_000);
 
+  let visibleCategories = $derived(applyCategoryPrefsFrontend(categories, categoryPrefs));
+
   let filteredCategories = $derived(
-    categories.filter((c) =>
+    visibleCategories.filter((c) =>
       c.title.toLowerCase().includes(categoryFilter.trim().toLowerCase())
     )
   );
@@ -114,6 +138,7 @@
     if (searchTimer) clearTimeout(searchTimer);
     if (hoverEpgTimer) clearTimeout(hoverEpgTimer);
     if (visibleEpgTimer) clearTimeout(visibleEpgTimer);
+    if (recTimer) clearInterval(recTimer);
     miniPlayerRef?.destroyPlayer();
     miniPlayerStreamUrl = null;
     api.cancelCatalogRequests('live').catch(() => {});
@@ -133,6 +158,7 @@
   function handleSearchInput(e: Event) {
     const q = (e.currentTarget as HTMLInputElement).value;
     channelSearch = q;
+    favoritesOnly = false;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -167,6 +193,7 @@
   }
 
   async function initLiveTv() {
+    favoritesOnly = false;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -181,6 +208,12 @@
       await Promise.all([
         api.getLiveCategories().then((cats) => {
           if (seq === requestId) categories = cats;
+        }),
+        api.getCategoryPrefs(portal.id, 'live').then((prefs) => {
+          if (seq === requestId) categoryPrefs = prefs;
+        }),
+        api.hasParentalPin().then((has) => {
+          if (seq === requestId) pinEnabled = has;
         }),
         fetchLivePage(1, true, seq, '*', ''),
       ]);
@@ -210,6 +243,13 @@
   }
 
   async function selectCategory(catId: string) {
+    const catObj = categories.find((c) => c.id === catId);
+    if (catObj && isCategoryPinProtected(catObj, categoryPrefs, pinEnabled) && !pinUnlocked) {
+      pendingUnlockCatId = catId;
+      pinModalOpen = true;
+      return;
+    }
+    favoritesOnly = false;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -458,6 +498,119 @@
       extra: ch.number,
     });
   }
+
+  function formatRecDuration(secs: number): string {
+    const m = Math.floor(secs / 60);
+    const s = secs % 60;
+    return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+  }
+
+  async function refreshActiveRecording() {
+    if (!activeRecording) return;
+    try {
+      const list = await api.listRecordings();
+      const found = list.find((r) => r.id === activeRecording?.id && r.is_recording);
+      if (found) {
+        activeRecording = found;
+      } else {
+        activeRecording = null;
+        if (recTimer) {
+          clearInterval(recTimer);
+          recTimer = null;
+        }
+      }
+    } catch {}
+  }
+
+  async function handleToggleRecord(ch: ChannelItem) {
+    recBusy = true;
+    try {
+      if (activeRecording && activeRecording.channel_name === ch.name) {
+        await api.stopRecording(activeRecording.id);
+        activeRecording = null;
+        if (recTimer) {
+          clearInterval(recTimer);
+          recTimer = null;
+        }
+        onNotify(`Saved recording for "${ch.name}"`);
+      } else {
+        if (activeRecording) {
+          await api.stopRecording(activeRecording.id);
+        }
+        const rec = await api.startRecording(ch.name, ch.cmd, portal.id);
+        activeRecording = rec;
+        if (recTimer) clearInterval(recTimer);
+        recTimer = setInterval(refreshActiveRecording, 1000);
+        onNotify(`Recording "${ch.name}"...`);
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      recBusy = false;
+    }
+  }
+
+  function isProgramInArchive(ch: ChannelItem, prog: EpgProgram): boolean {
+    if (!ch.has_archive) return false;
+    const now = nowTick;
+    if (prog.end_ts > now) return false;
+    const maxHours = ch.archive_duration_hours ?? 168;
+    return now - prog.start_ts <= maxHours * 3600;
+  }
+
+  function toggleFavoritesFilter() {
+    favoritesOnly = !favoritesOnly;
+    if (favoritesOnly) {
+      const favChannels: ChannelItem[] = favorites
+        .filter((f) => f.portal_id === portal.id && f.kind === 'live')
+        .map((f, idx) => ({
+          id: f.item_id,
+          number: f.extra ?? String(idx + 1),
+          name: f.title,
+          logo: f.poster,
+          category_id: f.category_id ?? '*',
+          cmd: f.cmd ?? '',
+          has_archive: false,
+          archive_duration_hours: null,
+        }));
+      resetListState();
+      const nextSlots: Record<number, ChannelItem> = {};
+      favChannels.forEach((ch, idx) => {
+        nextSlots[idx] = ch;
+      });
+      channelSlots = nextSlots;
+      loadedCount = favChannels.length;
+      totalChannels = favChannels.length;
+      hasMore = false;
+    } else {
+      resetAndLoad(selectedCategoryId, debouncedSearch);
+    }
+  }
+
+  async function handlePlayCatchup(ch: ChannelItem, prog: EpgProgram) {
+    playbackBusy = true;
+    try {
+      const res = await api.resolveCatchupStream({
+        channelId: ch.id,
+        cmd: ch.cmd,
+        startTs: prog.start_ts,
+        endTs: prog.end_ts,
+        title: `${ch.name} - ${prog.title}`,
+      });
+      if (res.launched_vlc) {
+        onNotify(`Playing catch-up "${prog.title}" in VLC`);
+      } else if (res.vlc_error) {
+        onNotify(res.vlc_error, true);
+      } else {
+        miniPlayerStreamUrl = res.proxy_url;
+        miniPlayerTitle = `${ch.name} - ${prog.title}`;
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      playbackBusy = false;
+    }
+  }
 </script>
 
 <div class="grid h-full min-h-0 grid-cols-12 grid-rows-[minmax(0,1fr)] overflow-hidden">
@@ -465,28 +618,75 @@
     class="col-span-3 flex h-full min-h-0 flex-col overflow-hidden border-r border-surface-700/70 bg-surface-900/60"
     style="contain: content;"
   >
-    <div class="shrink-0 border-b border-surface-700/70 p-3">
-      <div class="relative">
-        <Search class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
-        <input
-          type="text"
-          bind:value={categoryFilter}
-          placeholder="Filter categories..."
-          class="w-full rounded-lg border border-surface-700 bg-surface-850 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
-        />
+    <div class="shrink-0 border-b border-surface-700/70 p-3 space-y-2">
+      <div class="flex items-center gap-1.5">
+        <div class="relative flex-1">
+          <Search class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
+          <input
+            type="text"
+            bind:value={categoryFilter}
+            placeholder="Filter categories..."
+            class="w-full rounded-lg border border-surface-700 bg-surface-850 py-1.5 pl-8 pr-2.5 text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+          />
+        </div>
+        <button
+          type="button"
+          onclick={() => (catManagerOpen = true)}
+          title="Manage Categories"
+          class="rounded-lg border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:text-white"
+        >
+          <SlidersHorizontal class="h-3.5 w-3.5" />
+        </button>
+        {#if pinEnabled && pinUnlocked}
+          <button
+            type="button"
+            onclick={() => {
+              pinUnlocked = false;
+              const cur = categories.find((c) => c.id === selectedCategoryId);
+              if (cur && isCategoryPinProtected(cur, categoryPrefs, pinEnabled)) {
+                selectCategory('*');
+              }
+              onNotify('Parental lock enabled');
+            }}
+            title="Lock Parental Categories"
+            class="rounded-lg border border-amber-500/40 bg-amber-500/15 p-1.5 text-amber-300 hover:bg-amber-500/25"
+          >
+            <Unlock class="h-3.5 w-3.5" />
+          </button>
+        {/if}
       </div>
+
+      <button
+        type="button"
+        onclick={toggleFavoritesFilter}
+        class="flex w-full items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-semibold transition-colors {favoritesOnly
+          ? 'border-amber-500/50 bg-amber-500/15 text-amber-300'
+          : 'border-surface-700 bg-surface-850 text-slate-300 hover:text-white'}"
+      >
+        <span class="flex items-center gap-1.5">
+          <Star class="h-3.5 w-3.5 {favoritesOnly ? 'fill-amber-400 text-amber-400' : 'text-amber-400'}" />
+          Favorites
+        </span>
+        <span class="font-mono text-[10px]">{favoriteIds.size}</span>
+      </button>
     </div>
 
     <div class="flex-1 h-full min-h-0 overflow-y-auto overscroll-contain p-2 space-y-0.5">
       {#each filteredCategories as cat (cat.id)}
-        {@const active = !debouncedSearch && cat.id === selectedCategoryId}
+        {@const active = !favoritesOnly && !debouncedSearch && cat.id === selectedCategoryId}
+        {@const locked = isCategoryPinProtected(cat, categoryPrefs, pinEnabled) && !pinUnlocked}
         <button
           onclick={() => selectCategory(cat.id)}
           class="flex h-[40px] w-full shrink-0 items-center justify-between rounded-lg px-2.5 text-left text-xs {active
             ? 'bg-accent-500/20 font-semibold text-accent-300'
             : 'text-slate-300 hover:bg-surface-800'}"
         >
-          <span class="truncate pr-2">{cat.title}</span>
+          <span class="flex min-w-0 items-center gap-1.5 pr-2">
+            {#if locked}
+              <Lock class="h-3 w-3 shrink-0 text-amber-400" />
+            {/if}
+            <span class="truncate">{cat.title}</span>
+          </span>
           {#if cat.count !== null}
             <span
               class="shrink-0 rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
@@ -582,7 +782,14 @@
               </div>
 
               <div class="min-w-0 flex-1">
-                <div class="truncate line-clamp-1 text-xs font-semibold text-slate-100">{ch.name}</div>
+                <div class="flex items-center gap-1.5">
+                  <span class="truncate line-clamp-1 text-xs font-semibold text-slate-100">{ch.name}</span>
+                  {#if ch.has_archive}
+                    <span class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-sky-300">
+                      Catch-Up
+                    </span>
+                  {/if}
+                </div>
                 {#if summary?.now_playing}
                   <div class="truncate line-clamp-1 text-[11px] text-slate-400">
                     {summary.now_playing.title}
@@ -740,6 +947,22 @@
             <Play class="h-3.5 w-3.5" /> Built-in Player
           </button>
           <button
+            onclick={() => selectedChannel && handleToggleRecord(selectedChannel)}
+            disabled={recBusy}
+            class="flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors {activeRecording && activeRecording.channel_name === selectedChannel.name
+              ? 'border-rose-500/60 bg-rose-500/20 text-rose-200 hover:bg-rose-500/30'
+              : 'border-surface-700 bg-surface-850 text-slate-200 hover:border-rose-500/40 hover:text-rose-200'}"
+          >
+            {#if activeRecording && activeRecording.channel_name === selectedChannel.name}
+              <span class="h-2 w-2 animate-pulse rounded-full bg-rose-400"></span>
+              <Square class="h-3 w-3 fill-current" />
+              <span>Stop Rec ({formatRecDuration(activeRecording.duration_secs)} · {(activeRecording.bytes_written / (1024 * 1024)).toFixed(1)}MB)</span>
+            {:else}
+              <Disc class="h-3.5 w-3.5 text-rose-400" />
+              <span>Record</span>
+            {/if}
+          </button>
+          <button
             onclick={async () => {
               if (!selectedChannel) return;
               loadingEpg = true;
@@ -790,18 +1013,29 @@
               Up Next
             </div>
             {#each selectedEpg.up_next as prog (prog.id)}
+              {@const canCatchup = selectedChannel ? isProgramInArchive(selectedChannel, prog) : false}
               <div
                 class="flex items-start justify-between gap-3 rounded-lg border border-surface-800 bg-surface-850/70 px-3 py-2"
               >
-                <div class="min-w-0">
+                <div class="min-w-0 flex-1">
                   <div class="truncate text-xs font-medium text-slate-100">{prog.title}</div>
                   {#if prog.description}
                     <div class="truncate text-[11px] text-slate-500">{prog.description}</div>
                   {/if}
                 </div>
-                <span class="shrink-0 font-mono text-[11px] text-slate-400">
-                  {prog.start_formatted}
-                </span>
+                <div class="flex shrink-0 items-center gap-2">
+                  {#if canCatchup && selectedChannel}
+                    <button
+                      onclick={() => selectedChannel && handlePlayCatchup(selectedChannel, prog)}
+                      class="flex items-center gap-1 rounded-md bg-sky-500/20 px-2 py-0.5 text-[10px] font-semibold text-sky-300 hover:bg-sky-500 hover:text-white"
+                    >
+                      <History class="h-3 w-3" /> Watch Catch-Up
+                    </button>
+                  {/if}
+                  <span class="font-mono text-[11px] text-slate-400">
+                    {prog.start_formatted}
+                  </span>
+                </div>
               </div>
             {/each}
           </div>
@@ -814,3 +1048,34 @@
     {/if}
   </div>
 </div>
+
+<CategoryManagerModal
+  open={catManagerOpen}
+  portalId={portal.id}
+  section="live"
+  {categories}
+  prefs={categoryPrefs}
+  {pinEnabled}
+  onClose={() => (catManagerOpen = false)}
+  onSaved={(next) => (categoryPrefs = next)}
+/>
+
+<PinModal
+  open={pinModalOpen}
+  mode="verify"
+  onClose={() => {
+    pinModalOpen = false;
+    pendingUnlockCatId = null;
+  }}
+  onSubmit={async (pin) => {
+    const ok = await api.verifyParentalPin(pin);
+    if (!ok) return false;
+    pinUnlocked = true;
+    const targetCat = pendingUnlockCatId;
+    pendingUnlockCatId = null;
+    if (targetCat) {
+      await selectCategory(targetCat);
+    }
+    return true;
+  }}
+/>

@@ -12,7 +12,9 @@ use axum::{
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde::Deserialize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -21,6 +23,7 @@ pub struct StreamQuery {
     pub url: String,
     pub portal_id: Option<String>,
     pub stream_id: Option<String>,
+    pub record_id: Option<String>,
 }
 
 pub fn percent_encode_component(input: &str) -> String {
@@ -127,7 +130,15 @@ async fn handle_query_stream(
         reg.insert(resolved_stream_id.clone(), target.clone());
     }
 
-    relay_upstream(&state, method, &upstream_url, &target, &req_headers).await
+    relay_upstream(
+        &state,
+        method,
+        &upstream_url,
+        &target,
+        &req_headers,
+        query.record_id.as_deref(),
+    )
+    .await
 }
 
 async fn resolve_target_from_state(
@@ -187,7 +198,7 @@ async fn handle_primary_stream(
         return (StatusCode::NOT_FOUND, "Stream session not found").into_response();
     };
 
-    relay_upstream(&state, method, &target.target_url, &target, &req_headers).await
+    relay_upstream(&state, method, &target.target_url, &target, &req_headers, None).await
 }
 
 async fn handle_hls_subresource(
@@ -209,7 +220,7 @@ async fn handle_hls_subresource(
         return (StatusCode::BAD_REQUEST, "Malformed subresource URL").into_response();
     };
 
-    relay_upstream(&state, method, &decoded_url, &target, &req_headers).await
+    relay_upstream(&state, method, &decoded_url, &target, &req_headers, None).await
 }
 
 fn host_matches_portal(url_str: &str, portal_base_host: &str) -> bool {
@@ -365,6 +376,7 @@ async fn relay_upstream(
     upstream_url: &str,
     target: &StreamTarget,
     req_headers: &HeaderMap,
+    record_id: Option<&str>,
 ) -> Response {
     let mut current_url = upstream_url.to_string();
     let mut active_method = method.clone();
@@ -537,21 +549,64 @@ async fn relay_upstream(
         return resp;
     }
 
+    // Optional DVR teeing sink when record_id matches an active recording
+    let tee_sink: Option<(
+        tokio::io::BufWriter<tokio::fs::File>,
+        Arc<AtomicU64>,
+        tokio::sync::watch::Receiver<bool>,
+    )> = if let Some(rid) = record_id {
+        let handle_opt = state.active_recordings.read().await.get(rid).cloned();
+        if let Some(h) = handle_opt {
+            if let Ok(file) = tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&h.file_path)
+                .await
+            {
+                Some((
+                    tokio::io::BufWriter::new(file),
+                    h.bytes_written,
+                    h.cancel_tx.subscribe(),
+                ))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     // Stream chunks directly through a small bounded channel and close upstream immediately on drop.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     let mut byte_stream = upstream_resp.bytes_stream();
     tokio::spawn(async move {
+        let mut sink = tee_sink;
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
                 chunk_opt = byte_stream.next() => {
                     let Some(chunk_res) = chunk_opt else { break; };
+                    if let Ok(ref bytes_chunk) = chunk_res {
+                        if let Some((ref mut writer, ref counter, ref cancel_rx)) = sink {
+                            if !*cancel_rx.borrow() {
+                                if writer.write_all(bytes_chunk).await.is_ok() {
+                                    counter.fetch_add(bytes_chunk.len() as u64, Ordering::Relaxed);
+                                }
+                            }
+                        }
+                    }
                     let mapped = chunk_res.map_err(std::io::Error::other);
                     if tx.send(mapped).await.is_err() {
                         break;
                     }
                 }
             }
+        }
+        if let Some((mut writer, _, _)) = sink {
+            let _ = writer.flush().await;
+            let _ = writer.shutdown().await;
         }
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {

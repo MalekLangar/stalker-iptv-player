@@ -8,16 +8,32 @@
     Play,
     X,
     Loader2,
+    SlidersHorizontal,
+    Lock,
+    Unlock,
+    CheckCircle2,
   } from 'lucide-svelte';
-  import { api, markImageFailed, pruneSlotMap, trackThumbnailUrl } from '../api';
+  import {
+    api,
+    applyCategoryPrefsFrontend,
+    isCategoryPinProtected,
+    markImageFailed,
+    pruneSlotMap,
+    trackThumbnailUrl,
+  } from '../api';
   import type {
     CategoryItem,
+    CategoryPref,
     FavoriteItem,
     MediaItem,
     PortalProfile,
+    WatchProgressEntry,
   } from '../types';
   import VirtualGrid from './VirtualGrid.svelte';
   import MiniPlayer from './MiniPlayer.svelte';
+  import CategoryManagerModal from './CategoryManagerModal.svelte';
+  import PinModal from './PinModal.svelte';
+  import ContinueWatchingShelf from './ContinueWatchingShelf.svelte';
 
   interface Props {
     portal: PortalProfile;
@@ -29,6 +45,14 @@
   let { portal, favorites, onToggleFavorite, onNotify }: Props = $props();
 
   let categories: CategoryItem[] = $state([]);
+  let categoryPrefs: CategoryPref[] = $state([]);
+  let pinEnabled = $state(false);
+  let pinUnlocked = $state(false);
+  let pendingUnlockCatId: string | null = $state(null);
+  let pinModalOpen = $state(false);
+  let catManagerOpen = $state(false);
+  let favoritesOnly = $state(false);
+  let watchProgress: WatchProgressEntry[] = $state([]);
   let selectedCategoryId = $state('*');
   let search = $state('');
   let debouncedSearch = $state('');
@@ -56,6 +80,14 @@
         .filter((f) => f.portal_id === portal.id && f.kind === 'vod')
         .map((f) => f.item_id)
     )
+  );
+
+  let visibleCategories = $derived(applyCategoryPrefsFrontend(categories, categoryPrefs));
+  let vodContinueItems = $derived(
+    watchProgress.filter((w) => w.media_type === 'vod' && !w.completed)
+  );
+  let watchedVodIds = $derived(
+    new Set(watchProgress.filter((w) => w.media_type === 'vod' && w.completed).map((w) => w.item_id))
   );
 
   $effect(() => {
@@ -131,6 +163,15 @@
         .catch((err) => {
           if (seq === requestId) onNotify(String(err), true);
         }),
+      api.getCategoryPrefs(portal.id, 'vod').then((prefs) => {
+        if (seq === requestId) categoryPrefs = prefs;
+      }),
+      api.hasParentalPin().then((has) => {
+        if (seq === requestId) pinEnabled = has;
+      }),
+      api.getWatchProgress(portal.id).then((wp) => {
+        if (seq === requestId) watchProgress = wp;
+      }),
       loadPage(1, true, seq, '*', ''),
     ]);
   }
@@ -154,6 +195,13 @@
   }
 
   async function selectCategory(catId: string) {
+    const catObj = categories.find((c) => c.id === catId);
+    if (catObj && isCategoryPinProtected(catObj, categoryPrefs, pinEnabled) && !pinUnlocked) {
+      pendingUnlockCatId = catId;
+      pinModalOpen = true;
+      return;
+    }
+    favoritesOnly = false;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -162,6 +210,101 @@
     search = '';
     debouncedSearch = '';
     await resetAndLoad(catId, '');
+  }
+
+  function toggleFavoritesFilter() {
+    favoritesOnly = !favoritesOnly;
+    if (favoritesOnly) {
+      const favMovies: MediaItem[] = favorites
+        .filter((f) => f.portal_id === portal.id && f.kind === 'vod')
+        .map((f) => ({
+          id: f.item_id,
+          name: f.title,
+          original_name: null,
+          description: '',
+          poster: f.poster,
+          year: null,
+          rating: null,
+          genres: null,
+          director: null,
+          actors: null,
+          duration: null,
+          cmd: f.cmd ?? '',
+          category_id: f.category_id ?? '*',
+          is_series: false,
+        }));
+      resetListState();
+      const nextSlots: Record<number, MediaItem> = {};
+      favMovies.forEach((m, idx) => {
+        nextSlots[idx] = m;
+      });
+      slots = nextSlots;
+      loadedCount = favMovies.length;
+      totalItems = favMovies.length;
+      hasMore = false;
+    } else {
+      resetAndLoad(selectedCategoryId, debouncedSearch);
+    }
+  }
+
+  async function recordVodProgress(movie: MediaItem, positionSecs: number, durationSecs: number, completed = false) {
+    try {
+      watchProgress = await api.upsertWatchProgress({
+        portal_id: portal.id,
+        item_id: movie.id,
+        media_type: 'vod',
+        title: movie.name,
+        poster: movie.poster,
+        cmd: movie.cmd,
+        position_secs: positionSecs,
+        duration_secs: durationSecs,
+        completed,
+        updated_at: Math.floor(Date.now() / 1000),
+      });
+    } catch {}
+  }
+
+  async function handleResumeVod(entry: WatchProgressEntry) {
+    const movie: MediaItem = {
+      id: entry.item_id,
+      name: entry.title,
+      original_name: null,
+      description: '',
+      poster: entry.poster ?? null,
+      year: null,
+      rating: null,
+      genres: null,
+      director: null,
+      actors: null,
+      duration: null,
+      cmd: entry.cmd,
+      category_id: '*',
+      is_series: false,
+    };
+    selectedMovie = movie;
+  }
+
+  async function handleRemoveVodProgress(entry: WatchProgressEntry) {
+    try {
+      watchProgress = await api.removeWatchProgress(portal.id, entry.item_id, 'vod');
+    } catch {}
+  }
+
+  async function handleToggleVodWatched(movie: MediaItem) {
+    const currentlyWatched = watchedVodIds.has(movie.id);
+    try {
+      watchProgress = await api.toggleWatchedStatus({
+        portalId: portal.id,
+        itemId: movie.id,
+        mediaType: 'vod',
+        title: movie.name,
+        poster: movie.poster,
+        cmd: movie.cmd,
+        completed: !currentlyWatched,
+      });
+    } catch (err) {
+      onNotify(String(err), true);
+    }
   }
 
   async function loadPage(
@@ -270,6 +413,7 @@
       });
       if (res.launched_vlc) {
         onNotify(`Playing "${movie.name}" in VLC`);
+        recordVodProgress(movie, 1, 0, false);
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
         miniPlayerTitle = res.title;
@@ -328,20 +472,66 @@
       </div>
     </div>
 
-    <div class="flex gap-1.5 overflow-x-auto pb-1">
-      {#each categories as cat (cat.id)}
-        {@const active = !debouncedSearch && cat.id === selectedCategoryId}
+    <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
+      <button
+        type="button"
+        onclick={toggleFavoritesFilter}
+        class="flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium {favoritesOnly
+          ? 'bg-amber-500 text-white'
+          : 'bg-surface-850 text-amber-300 hover:bg-surface-800'}"
+      >
+        <Star class="h-3 w-3 {favoritesOnly ? 'fill-current' : ''}" /> Favorites ({favoriteIds.size})
+      </button>
+
+      {#each visibleCategories as cat (cat.id)}
+        {@const active = !favoritesOnly && !debouncedSearch && cat.id === selectedCategoryId}
+        {@const locked = isCategoryPinProtected(cat, categoryPrefs, pinEnabled) && !pinUnlocked}
         <button
           onclick={() => selectCategory(cat.id)}
-          class="shrink-0 rounded-full px-3 py-1 text-xs font-medium {active
+          class="flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium {active
             ? 'bg-accent-500 text-white'
             : 'bg-surface-850 text-slate-300 hover:bg-surface-800'}"
         >
-          {cat.title}
+          {#if locked}
+            <Lock class="h-3 w-3 text-amber-400" />
+          {/if}
+          <span>{cat.title}</span>
         </button>
       {/each}
+
+      <button
+        type="button"
+        onclick={() => (catManagerOpen = true)}
+        title="Manage Categories"
+        class="ml-auto shrink-0 rounded-full border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:text-white"
+      >
+        <SlidersHorizontal class="h-3.5 w-3.5" />
+      </button>
+      {#if pinEnabled && pinUnlocked}
+        <button
+          type="button"
+          onclick={() => {
+            pinUnlocked = false;
+            const cur = categories.find((c) => c.id === selectedCategoryId);
+            if (cur && isCategoryPinProtected(cur, categoryPrefs, pinEnabled)) {
+              selectCategory('*');
+            }
+            onNotify('Parental lock enabled');
+          }}
+          title="Lock Parental Categories"
+          class="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 p-1.5 text-amber-300"
+        >
+          <Unlock class="h-3.5 w-3.5" />
+        </button>
+      {/if}
     </div>
   </div>
+
+  <ContinueWatchingShelf
+    items={vodContinueItems}
+    onResume={handleResumeVod}
+    onRemove={handleRemoveVodProgress}
+  />
 
   <div class="flex-1 h-full min-h-0 overflow-hidden p-4">
     <VirtualGrid
@@ -445,6 +635,7 @@
           title={miniPlayerTitle}
           onOpenInVlc={() => selectedMovie && playMovie(selectedMovie, true)}
           onClose={() => (miniPlayerUrl = null)}
+          onProgress={(pos, dur) => selectedMovie && recordVodProgress(selectedMovie, pos, dur)}
         />
 
         <div class="flex flex-col gap-5 sm:flex-row">
@@ -522,6 +713,17 @@
                 <Star class="h-3.5 w-3.5" />
                 {favoriteIds.has(selectedMovie.id) ? 'Favorited' : 'Favorite'}
               </button>
+              <button
+                onclick={() => selectedMovie && handleToggleVodWatched(selectedMovie)}
+                class="flex items-center gap-1.5 rounded-xl border border-surface-700 px-3 py-2 text-xs font-medium {watchedVodIds.has(
+                  selectedMovie.id
+                )
+                  ? 'border-emerald-500/50 bg-emerald-500/15 text-emerald-300'
+                  : 'text-slate-300 hover:bg-surface-800'}"
+              >
+                <CheckCircle2 class="h-3.5 w-3.5" />
+                {watchedVodIds.has(selectedMovie.id) ? 'Watched' : 'Mark Watched'}
+              </button>
             </div>
           </div>
         </div>
@@ -529,3 +731,34 @@
     </div>
   </div>
 {/if}
+
+<CategoryManagerModal
+  open={catManagerOpen}
+  portalId={portal.id}
+  section="vod"
+  {categories}
+  prefs={categoryPrefs}
+  {pinEnabled}
+  onClose={() => (catManagerOpen = false)}
+  onSaved={(next) => (categoryPrefs = next)}
+/>
+
+<PinModal
+  open={pinModalOpen}
+  mode="verify"
+  onClose={() => {
+    pinModalOpen = false;
+    pendingUnlockCatId = null;
+  }}
+  onSubmit={async (pin) => {
+    const ok = await api.verifyParentalPin(pin);
+    if (!ok) return false;
+    pinUnlocked = true;
+    const targetCat = pendingUnlockCatId;
+    pendingUnlockCatId = null;
+    if (targetCat) {
+      await selectCategory(targetCat);
+    }
+    return true;
+  }}
+/>

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import { Server, Loader2 } from 'lucide-svelte';
+  import { Server, Loader2, Activity, Disc, Download } from 'lucide-svelte';
+  import { check, type Update } from '@tauri-apps/plugin-updater';
   import { api, normalizeConnectionError } from './lib/api';
   import type {
     ActiveTab,
@@ -12,6 +13,9 @@
   } from './lib/types';
   import NavRail from './lib/components/NavRail.svelte';
   import PortalManagerModal from './lib/components/PortalManagerModal.svelte';
+  import AccountHealthDrawer from './lib/components/AccountHealthDrawer.svelte';
+  import RecordingsModal from './lib/components/RecordingsModal.svelte';
+  import UpdateModal from './lib/components/UpdateModal.svelte';
   import LiveTvView from './lib/components/LiveTvView.svelte';
   import VodView from './lib/components/VodView.svelte';
   import SeriesView from './lib/components/SeriesView.svelte';
@@ -36,6 +40,10 @@
   let connectingId: string | null = $state(null);
   let connectionError: ConnectionDiagnostic | null = $state(null);
   let portalModalOpen = $state(false);
+  let healthDrawerOpen = $state(false);
+  let recordingsModalOpen = $state(false);
+  let updateModalOpen = $state(false);
+  let availableUpdate: Update | null = $state(null);
   let initializing = $state(true);
 
   let toast: { message: string; isError: boolean } | null = $state(null);
@@ -44,6 +52,16 @@
   let activePortal = $derived(
     store.portals.find((p) => p.id === store.active_portal_id) ?? null
   );
+
+  function headerDaysRemaining(expiresAt: string | null | undefined): string | null {
+    if (!expiresAt) return null;
+    if (expiresAt.toLowerCase().includes('unlimited')) return 'Unlimited';
+    const ts = Date.parse(expiresAt.replace(' UTC', 'Z'));
+    if (Number.isNaN(ts)) return null;
+    const diffDays = Math.ceil((ts - Date.now()) / (1000 * 60 * 60 * 24));
+    if (diffDays < 0) return 'Expired';
+    return `${diffDays}d left`;
+  }
 
   function notify(message: string, isError = false) {
     toast = { message, isError };
@@ -66,6 +84,16 @@
     } finally {
       initializing = false;
     }
+
+    // Non-blocking startup update check (silently ignore offline/network errors)
+    check()
+      .then((upd) => {
+        if (upd) {
+          availableUpdate = upd;
+          updateModalOpen = true;
+        }
+      })
+      .catch(() => {});
   });
 
   async function connectToPortal(portalId: string) {
@@ -127,7 +155,64 @@
     onOpenPortalManager={() => (portalModalOpen = true)}
   />
 
-  <main class="relative flex-1 h-full min-h-0 overflow-hidden">
+  <div class="flex flex-1 flex-col h-full min-h-0 overflow-hidden">
+    <header class="flex h-11 shrink-0 items-center justify-between border-b border-surface-800 bg-surface-900/80 px-4">
+      <div class="flex items-center gap-2 min-w-0">
+        <button
+          onclick={() => (portalModalOpen = true)}
+          class="flex items-center gap-2 rounded-lg border border-surface-700 bg-surface-850 px-2.5 py-1 text-xs text-slate-200 hover:border-accent-500/50 hover:text-white"
+        >
+          <Server class="h-3.5 w-3.5 text-accent-400" />
+          <span class="max-w-44 truncate font-semibold">
+            {activePortal ? activePortal.name : 'Select Source'}
+          </span>
+          {#if activePortal}
+            <span class="rounded bg-surface-800 px-1.5 py-0.5 text-[10px] uppercase text-slate-400">
+              {activePortal.provider_type ?? 'stalker'}
+            </span>
+          {/if}
+        </button>
+      </div>
+
+      <div class="flex items-center gap-2">
+        {#if availableUpdate}
+          <button
+            onclick={() => (updateModalOpen = true)}
+            class="flex items-center gap-1.5 rounded-full border border-accent-500/50 bg-accent-500/15 px-3 py-1 text-[11px] font-semibold text-accent-300 hover:bg-accent-500/25"
+          >
+            <Download class="h-3 w-3" />
+            <span>Update v{availableUpdate.version}</span>
+          </button>
+        {/if}
+
+        <button
+          onclick={() => (recordingsModalOpen = true)}
+          class="flex items-center gap-1.5 rounded-full border border-surface-700 bg-surface-850 px-3 py-1 text-[11px] font-medium text-slate-200 hover:border-rose-500/50 hover:text-white"
+        >
+          <Disc class="h-3 w-3 text-rose-400" />
+          <span>Recordings</span>
+        </button>
+
+        {#if activePortal}
+          {@const rem = headerDaysRemaining(activePortal.account_info?.expires_at)}
+          <button
+            onclick={() => (healthDrawerOpen = true)}
+            class="flex items-center gap-1.5 rounded-full border border-surface-700 bg-surface-850 px-3 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50 hover:text-white"
+          >
+            <span
+              class="h-2 w-2 rounded-full {isConnected ? 'bg-emerald-400' : 'bg-amber-400'}"
+            ></span>
+            <Activity class="h-3 w-3 text-accent-400" />
+            <span>{isConnected ? (activePortal.account_info?.status_label ?? 'Active') : 'Disconnected'}</span>
+            {#if rem}
+              <span class="text-slate-400">· {rem}</span>
+            {/if}
+          </button>
+        {/if}
+      </div>
+    </header>
+
+    <main class="relative flex-1 min-h-0 overflow-hidden">
     {#if initializing}
       <div class="flex h-full items-center justify-center gap-2 text-xs text-slate-400">
         <Loader2 class="h-5 w-5 animate-spin text-accent-400" /> Initializing StalkerPulse...
@@ -138,6 +223,10 @@
         {activePortal}
         onSettingsUpdated={handleSettingsUpdated}
         onOffsetUpdated={handleOffsetUpdated}
+        onUpdateAvailable={(upd) => {
+          availableUpdate = upd;
+          updateModalOpen = true;
+        }}
         onNotify={notify}
       />
     {:else if !activePortal || !isConnected}
@@ -199,6 +288,7 @@
       </div>
     {/if}
   </main>
+  </div>
 
   <PortalManagerModal
     open={portalModalOpen}
@@ -209,5 +299,26 @@
     onClose={() => (portalModalOpen = false)}
     onConnect={connectToPortal}
     onPortalsUpdated={handlePortalsUpdated}
+  />
+
+  <AccountHealthDrawer
+    open={healthDrawerOpen}
+    portal={activePortal}
+    {isConnected}
+    onClose={() => (healthDrawerOpen = false)}
+    onOpenPortalManager={() => (portalModalOpen = true)}
+  />
+
+  <RecordingsModal
+    open={recordingsModalOpen}
+    onClose={() => (recordingsModalOpen = false)}
+    onNotify={notify}
+  />
+
+  <UpdateModal
+    open={updateModalOpen}
+    update={availableUpdate}
+    onClose={() => (updateModalOpen = false)}
+    onNotify={notify}
   />
 </div>

@@ -1,21 +1,28 @@
 use crate::models::{
-    CategoryItem, ChannelItem, PagedMediaResponse, PersistedStore, RawEpgEvent,
+    CategoryItem, ChannelItem, MediaItem, PagedMediaResponse, PersistedStore, ProviderType,
+    RawEpgEvent,
 };
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::path::PathBuf;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 use tokio::sync::{watch, Mutex, RwLock};
 
 #[derive(Debug, Clone)]
 pub struct ActiveSession {
     pub portal_id: String,
+    pub provider_type: ProviderType,
     pub api_endpoint: String,
     pub referer_url: String,
     pub base_host: String,
     pub mac_address: String,
     pub stb_model: String,
     pub token: String,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub m3u_source: Option<String>,
+    pub xmltv_url: Option<String>,
     pub sn: Option<String>,
     pub device_id: Option<String>,
     pub device_id2: Option<String>,
@@ -109,19 +116,37 @@ impl<K: Eq + Hash + Clone, V> BoundedLruCache<K, V> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ActiveRecordingHandle {
+    pub id: String,
+    pub portal_id: String,
+    pub channel_name: String,
+    pub file_path: PathBuf,
+    pub started_at: i64,
+    pub bytes_written: Arc<AtomicU64>,
+    pub cancel_tx: watch::Sender<bool>,
+}
+
 pub struct AppState {
     pub http_client: reqwest::Client,
     pub stream_client: reqwest::Client,
     pub store_path: PathBuf,
+    pub default_recordings_dir: PathBuf,
     pub store: RwLock<PersistedStore>,
     pub session: RwLock<Option<ActiveSession>>,
     pub categories_cache: RwLock<PortalCategoriesCache>,
     pub all_live_channels: RwLock<Option<Vec<ChannelItem>>>,
+    pub xtream_live_cache: RwLock<Option<Vec<ChannelItem>>>,
+    pub xtream_vod_cache: RwLock<Option<Vec<MediaItem>>>,
+    pub xtream_series_cache: RwLock<Option<Vec<MediaItem>>>,
+    pub m3u_channels_cache: RwLock<Option<(Vec<CategoryItem>, Vec<ChannelItem>)>>,
+    pub xmltv_epg_cache: RwLock<Option<HashMap<String, Vec<RawEpgEvent>>>>,
     pub live_pages_cache: Mutex<BoundedLruCache<(String, String, usize), CachedLivePage>>,
     pub media_pages_cache:
         Mutex<BoundedLruCache<(String, String, String, usize), PagedMediaResponse>>,
     pub epg_cache: Mutex<BoundedLruCache<String, CachedEpgEntry>>,
     pub stream_registry: RwLock<HashMap<String, StreamTarget>>,
+    pub active_recordings: RwLock<HashMap<String, ActiveRecordingHandle>>,
     pub live_req_tx: watch::Sender<u64>,
     pub vod_req_tx: watch::Sender<u64>,
     pub series_req_tx: watch::Sender<u64>,
@@ -133,6 +158,7 @@ impl AppState {
         http_client: reqwest::Client,
         stream_client: reqwest::Client,
         store_path: PathBuf,
+        default_recordings_dir: PathBuf,
         initial_store: PersistedStore,
         proxy_port: u16,
     ) -> Arc<Self> {
@@ -144,14 +170,21 @@ impl AppState {
             http_client,
             stream_client,
             store_path,
+            default_recordings_dir,
             store: RwLock::new(initial_store),
             session: RwLock::new(None),
             categories_cache: RwLock::new(PortalCategoriesCache::default()),
             all_live_channels: RwLock::new(None),
+            xtream_live_cache: RwLock::new(None),
+            xtream_vod_cache: RwLock::new(None),
+            xtream_series_cache: RwLock::new(None),
+            m3u_channels_cache: RwLock::new(None),
+            xmltv_epg_cache: RwLock::new(None),
             live_pages_cache: Mutex::new(BoundedLruCache::new(64)),
             media_pages_cache: Mutex::new(BoundedLruCache::new(48)),
             epg_cache: Mutex::new(BoundedLruCache::new(200)),
             stream_registry: RwLock::new(HashMap::new()),
+            active_recordings: RwLock::new(HashMap::new()),
             live_req_tx,
             vod_req_tx,
             series_req_tx,
@@ -165,6 +198,11 @@ impl AppState {
             *cats = PortalCategoriesCache::default();
         }
         *self.all_live_channels.write().await = None;
+        *self.xtream_live_cache.write().await = None;
+        *self.xtream_vod_cache.write().await = None;
+        *self.xtream_series_cache.write().await = None;
+        *self.m3u_channels_cache.write().await = None;
+        *self.xmltv_epg_cache.write().await = None;
         self.live_pages_cache.lock().await.clear();
         self.media_pages_cache.lock().await.clear();
         self.epg_cache.lock().await.clear();

@@ -12,18 +12,35 @@
     Copy,
     AlertCircle,
     Film,
+    SlidersHorizontal,
+    Lock,
+    Unlock,
+    CheckCircle2,
+    SkipForward,
   } from 'lucide-svelte';
-  import { api, markImageFailed, pruneSlotMap, trackThumbnailUrl } from '../api';
+  import {
+    api,
+    applyCategoryPrefsFrontend,
+    isCategoryPinProtected,
+    markImageFailed,
+    pruneSlotMap,
+    trackThumbnailUrl,
+  } from '../api';
   import type {
     CategoryItem,
+    CategoryPref,
     EpisodeItem,
     FavoriteItem,
     MediaItem,
     PortalProfile,
     SeasonItem,
+    WatchProgressEntry,
   } from '../types';
   import VirtualGrid from './VirtualGrid.svelte';
   import MiniPlayer from './MiniPlayer.svelte';
+  import CategoryManagerModal from './CategoryManagerModal.svelte';
+  import PinModal from './PinModal.svelte';
+  import ContinueWatchingShelf from './ContinueWatchingShelf.svelte';
 
   interface Props {
     portal: PortalProfile;
@@ -35,6 +52,14 @@
   let { portal, favorites, onToggleFavorite, onNotify }: Props = $props();
 
   let categories: CategoryItem[] = $state([]);
+  let categoryPrefs: CategoryPref[] = $state([]);
+  let pinEnabled = $state(false);
+  let pinUnlocked = $state(false);
+  let pendingUnlockCatId: string | null = $state(null);
+  let pinModalOpen = $state(false);
+  let catManagerOpen = $state(false);
+  let favoritesOnly = $state(false);
+  let watchProgress: WatchProgressEntry[] = $state([]);
   let selectedCategoryId = $state('*');
   let search = $state('');
   let debouncedSearch = $state('');
@@ -76,6 +101,21 @@
         .filter((f) => f.portal_id === portal.id && f.kind === 'series')
         .map((f) => f.item_id)
     )
+  );
+
+  let visibleCategories = $derived(applyCategoryPrefsFrontend(categories, categoryPrefs));
+  let seriesContinueItems = $derived(
+    watchProgress.filter((w) => w.media_type === 'episode' && !w.completed)
+  );
+  let watchedEpisodeIds = $derived(
+    new Set(
+      watchProgress
+        .filter((w) => w.media_type === 'episode' && w.completed)
+        .map((w) => w.item_id)
+    )
+  );
+  let nextUnwatchedEpisode = $derived(
+    episodes.find((ep) => !watchedEpisodeIds.has(ep.id)) ?? episodes[0] ?? null
   );
 
   $effect(() => {
@@ -153,6 +193,15 @@
         .catch((err) => {
           if (seq === requestId) onNotify(String(err), true);
         }),
+      api.getCategoryPrefs(portal.id, 'series').then((prefs) => {
+        if (seq === requestId) categoryPrefs = prefs;
+      }),
+      api.hasParentalPin().then((has) => {
+        if (seq === requestId) pinEnabled = has;
+      }),
+      api.getWatchProgress(portal.id).then((wp) => {
+        if (seq === requestId) watchProgress = wp;
+      }),
       loadPage(1, true, seq, '*', ''),
     ]);
   }
@@ -177,6 +226,13 @@
   }
 
   async function selectCategory(catId: string) {
+    const catObj = categories.find((c) => c.id === catId);
+    if (catObj && isCategoryPinProtected(catObj, categoryPrefs, pinEnabled) && !pinUnlocked) {
+      pendingUnlockCatId = catId;
+      pinModalOpen = true;
+      return;
+    }
+    favoritesOnly = false;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -185,6 +241,133 @@
     search = '';
     debouncedSearch = '';
     await resetAndLoad(catId, '');
+  }
+
+  function toggleFavoritesFilter() {
+    favoritesOnly = !favoritesOnly;
+    if (favoritesOnly) {
+      const favSeries: MediaItem[] = favorites
+        .filter((f) => f.portal_id === portal.id && f.kind === 'series')
+        .map((f) => ({
+          id: f.item_id,
+          name: f.title,
+          original_name: null,
+          description: '',
+          poster: f.poster,
+          year: null,
+          rating: null,
+          genres: null,
+          director: null,
+          actors: null,
+          duration: null,
+          cmd: f.cmd ?? '',
+          category_id: f.category_id ?? '*',
+          is_series: true,
+        }));
+      resetListState();
+      const nextSlots: Record<number, MediaItem> = {};
+      favSeries.forEach((s, idx) => {
+        nextSlots[idx] = s;
+      });
+      slots = nextSlots;
+      loadedCount = favSeries.length;
+      totalItems = favSeries.length;
+      hasMore = false;
+    } else {
+      resetAndLoad(selectedCategoryId, debouncedSearch);
+    }
+  }
+
+  function parseSeasonNum(season: SeasonItem | null): number | null {
+    if (!season) return null;
+    const n = Number.parseInt(season.season_number, 10);
+    return Number.isNaN(n) ? null : n;
+  }
+
+  async function recordEpisodeProgress(
+    ep: EpisodeItem,
+    positionSecs: number,
+    durationSecs: number,
+    completed = false
+  ) {
+    if (!selectedSeries) return;
+    const seasonLabel = activeSeason?.name ? `${activeSeason.name} ` : '';
+    const fullTitle = `${selectedSeries.name} - ${seasonLabel}E${ep.episode_number}`;
+    try {
+      watchProgress = await api.upsertWatchProgress({
+        portal_id: portal.id,
+        item_id: ep.id,
+        media_type: 'episode',
+        series_id: selectedSeries.id,
+        season_num: parseSeasonNum(activeSeason),
+        episode_num: ep.episode_number,
+        title: fullTitle,
+        poster: selectedSeries.poster,
+        cmd: ep.cmd,
+        position_secs: positionSecs,
+        duration_secs: durationSecs,
+        completed,
+        updated_at: Math.floor(Date.now() / 1000),
+      });
+    } catch {}
+  }
+
+  async function handleToggleEpisodeWatched(ep: EpisodeItem) {
+    if (!selectedSeries) return;
+    const currentlyWatched = watchedEpisodeIds.has(ep.id);
+    const seasonLabel = activeSeason?.name ? `${activeSeason.name} ` : '';
+    const fullTitle = `${selectedSeries.name} - ${seasonLabel}E${ep.episode_number}`;
+    try {
+      watchProgress = await api.toggleWatchedStatus({
+        portalId: portal.id,
+        itemId: ep.id,
+        mediaType: 'episode',
+        seriesId: selectedSeries.id,
+        seasonNum: parseSeasonNum(activeSeason),
+        episodeNum: ep.episode_number,
+        title: fullTitle,
+        poster: selectedSeries.poster,
+        cmd: ep.cmd,
+        completed: !currentlyWatched,
+      });
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
+  async function handleResumeEpisode(entry: WatchProgressEntry) {
+    const ep: EpisodeItem = {
+      id: entry.item_id,
+      series_id: entry.series_id ?? '',
+      season_id: entry.season_num != null ? String(entry.season_num) : '',
+      episode_number: entry.episode_num ?? 1,
+      title: entry.title,
+      cmd: entry.cmd,
+      is_episode: true,
+      uses_inline_series: false,
+      media_type: 'series',
+    };
+    try {
+      const res = await api.playEpisode({
+        episode: ep,
+        title: entry.title,
+        poster: entry.poster ?? null,
+        forceVlc: true,
+      });
+      if (res.launched_vlc) {
+        onNotify(`Playing "${entry.title}" in VLC`);
+      } else if (res.vlc_error) {
+        onNotify(res.vlc_error, true);
+      }
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
+  async function handleRemoveEpisodeProgress(entry: WatchProgressEntry) {
+    try {
+      watchProgress = await api.removeWatchProgress(portal.id, entry.item_id, 'episode');
+    } catch {}
   }
 
   async function loadPage(
@@ -366,6 +549,7 @@
       });
       if (res.launched_vlc) {
         onNotify(`Playing "${fullTitle}" in VLC`);
+        recordEpisodeProgress(ep, 1, 0, true);
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
         miniPlayerTitle = res.title;
@@ -503,6 +687,7 @@
         title={miniPlayerTitle}
         onOpenInVlc={() => playingEpisode && playEpisode(playingEpisode, true)}
         onClose={() => (miniPlayerUrl = null)}
+        onProgress={(pos, dur) => playingEpisode && recordEpisodeProgress(playingEpisode, pos, dur)}
       />
 
       <!-- Season Selector -->
@@ -548,6 +733,17 @@
             </span>
           {/if}
         </span>
+
+        {#if nextUnwatchedEpisode}
+          <button
+            type="button"
+            onclick={() => nextUnwatchedEpisode && playEpisode(nextUnwatchedEpisode, true)}
+            class="flex items-center gap-1.5 rounded-lg bg-accent-500/20 px-3 py-1 text-xs font-semibold text-accent-300 hover:bg-accent-500 hover:text-white"
+          >
+            <SkipForward class="h-3.5 w-3.5" />
+            Next Episode (E{nextUnwatchedEpisode.episode_number})
+          </button>
+        {/if}
       </div>
 
       <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-1.5 pr-1">
@@ -567,8 +763,11 @@
           </div>
         {:else}
           {#each episodes as ep (ep.id)}
+            {@const isWatched = watchedEpisodeIds.has(ep.id)}
             <div
-              class="flex h-[56px] shrink-0 items-center justify-between gap-3 rounded-xl border border-surface-800 bg-surface-900 px-3.5 hover:border-surface-700"
+              class="flex h-[56px] shrink-0 items-center justify-between gap-3 rounded-xl border px-3.5 {isWatched
+                ? 'border-emerald-500/30 bg-surface-900/70'
+                : 'border-surface-800 bg-surface-900 hover:border-surface-700'}"
             >
               <div class="flex min-w-0 items-center gap-3">
                 <span
@@ -579,9 +778,24 @@
                 <span class="truncate text-xs font-medium text-white" title={ep.title}>
                   {ep.title}
                 </span>
+                {#if isWatched}
+                  <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                    <CheckCircle2 class="h-3 w-3" /> Watched
+                  </span>
+                {/if}
               </div>
 
               <div class="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onclick={() => handleToggleEpisodeWatched(ep)}
+                  title={isWatched ? 'Mark Unwatched' : 'Mark Watched'}
+                  class="rounded-lg border p-1.5 {isWatched
+                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                    : 'border-surface-700 bg-surface-850 text-slate-400 hover:text-white'}"
+                >
+                  <CheckCircle2 class="h-3.5 w-3.5" />
+                </button>
                 <button
                   type="button"
                   onclick={() => playEpisode(ep, true)}
@@ -648,20 +862,66 @@
         </div>
       </div>
 
-      <div class="flex gap-1.5 overflow-x-auto pb-1">
-        {#each categories as cat (cat.id)}
-          {@const active = !debouncedSearch && cat.id === selectedCategoryId}
+      <div class="flex items-center gap-1.5 overflow-x-auto pb-1">
+        <button
+          type="button"
+          onclick={toggleFavoritesFilter}
+          class="flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium {favoritesOnly
+            ? 'bg-amber-500 text-white'
+            : 'bg-surface-850 text-amber-300 hover:bg-surface-800'}"
+        >
+          <Star class="h-3 w-3 {favoritesOnly ? 'fill-current' : ''}" /> Favorites ({favoriteIds.size})
+        </button>
+
+        {#each visibleCategories as cat (cat.id)}
+          {@const active = !favoritesOnly && !debouncedSearch && cat.id === selectedCategoryId}
+          {@const locked = isCategoryPinProtected(cat, categoryPrefs, pinEnabled) && !pinUnlocked}
           <button
             onclick={() => selectCategory(cat.id)}
-            class="shrink-0 rounded-full px-3 py-1 text-xs font-medium {active
+            class="flex shrink-0 items-center gap-1 rounded-full px-3 py-1 text-xs font-medium {active
               ? 'bg-accent-500 text-white'
               : 'bg-surface-850 text-slate-300 hover:bg-surface-800'}"
           >
-            {cat.title}
+            {#if locked}
+              <Lock class="h-3 w-3 text-amber-400" />
+            {/if}
+            <span>{cat.title}</span>
           </button>
         {/each}
+
+        <button
+          type="button"
+          onclick={() => (catManagerOpen = true)}
+          title="Manage Categories"
+          class="ml-auto shrink-0 rounded-full border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:text-white"
+        >
+          <SlidersHorizontal class="h-3.5 w-3.5" />
+        </button>
+        {#if pinEnabled && pinUnlocked}
+          <button
+            type="button"
+            onclick={() => {
+              pinUnlocked = false;
+              const cur = categories.find((c) => c.id === selectedCategoryId);
+              if (cur && isCategoryPinProtected(cur, categoryPrefs, pinEnabled)) {
+                selectCategory('*');
+              }
+              onNotify('Parental lock enabled');
+            }}
+            title="Lock Parental Categories"
+            class="shrink-0 rounded-full border border-amber-500/40 bg-amber-500/15 p-1.5 text-amber-300"
+          >
+            <Unlock class="h-3.5 w-3.5" />
+          </button>
+        {/if}
       </div>
     </div>
+
+    <ContinueWatchingShelf
+      items={seriesContinueItems}
+      onResume={handleResumeEpisode}
+      onRemove={handleRemoveEpisodeProgress}
+    />
 
     <div class="flex-1 h-full min-h-0 overflow-hidden p-4">
       <VirtualGrid
@@ -739,3 +999,34 @@
     </div>
   </div>
 {/if}
+
+<CategoryManagerModal
+  open={catManagerOpen}
+  portalId={portal.id}
+  section="series"
+  {categories}
+  prefs={categoryPrefs}
+  {pinEnabled}
+  onClose={() => (catManagerOpen = false)}
+  onSaved={(next) => (categoryPrefs = next)}
+/>
+
+<PinModal
+  open={pinModalOpen}
+  mode="verify"
+  onClose={() => {
+    pinModalOpen = false;
+    pendingUnlockCatId = null;
+  }}
+  onSubmit={async (pin) => {
+    const ok = await api.verifyParentalPin(pin);
+    if (!ok) return false;
+    pinUnlocked = true;
+    const targetCat = pendingUnlockCatId;
+    pendingUnlockCatId = null;
+    if (targetCat) {
+      await selectCategory(targetCat);
+    }
+    return true;
+  }}
+/>

@@ -2,6 +2,7 @@ import { invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
   CategoryItem,
+  CategoryPref,
   ChannelEpgSummary,
   ConnectionDiagnostic,
   EpisodeItem,
@@ -10,9 +11,13 @@ import type {
   PagedMediaResponse,
   PersistedStore,
   PlaybackResolution,
+  PortalDiagnosticsReport,
   PortalProfile,
+  ProviderType,
+  RecordingEntry,
   SeasonItem,
   VlcStatus,
+  WatchProgressEntry,
 } from './types';
 
 const MAX_THUMBNAIL_CACHE = 150;
@@ -108,8 +113,13 @@ export const api = {
   savePortalProfile: (params: {
     id: string | null;
     name: string;
+    providerType?: ProviderType;
     portalUrl: string;
     macAddress: string;
+    username?: string | null;
+    password?: string | null;
+    m3uSource?: string | null;
+    xmltvUrl?: string | null;
     epgOffsetMinutes: number;
     stbModel?: string | null;
     sn?: string | null;
@@ -120,8 +130,13 @@ export const api = {
     invoke<PortalProfile>('save_portal_profile', {
       id: params.id,
       name: params.name,
+      providerType: params.providerType ?? 'stalker',
       portalUrl: params.portalUrl,
       macAddress: params.macAddress,
+      username: params.username ?? null,
+      password: params.password ?? null,
+      m3uSource: params.m3uSource ?? null,
+      xmltvUrl: params.xmltvUrl ?? null,
       epgOffsetMinutes: params.epgOffsetMinutes,
       stbModel: params.stbModel ?? null,
       sn: params.sn ?? null,
@@ -237,6 +252,95 @@ export const api = {
     invoke<AppSettings>('update_app_settings', { settings }),
 
   checkVlcStatus: () => invoke<VlcStatus>('check_vlc_status'),
+
+  runPortalDiagnostics: () => invoke<PortalDiagnosticsReport>('run_portal_diagnostics'),
+
+  startRecording: (channelName: string, streamUrl: string, portalId: string) =>
+    invoke<RecordingEntry>('start_recording', { channelName, streamUrl, portalId }),
+
+  stopRecording: (recordingId: string) =>
+    invoke<RecordingEntry>('stop_recording', { recordingId }),
+
+  listRecordings: () => invoke<RecordingEntry[]>('list_recordings'),
+
+  deleteRecording: (recordingId: string) =>
+    invoke<void>('delete_recording', { recordingId }),
+
+  openRecordingsFolder: () => invoke<void>('open_recordings_folder'),
+
+  playRecording: (filePath: string, title: string) =>
+    invoke<void>('play_recording', { filePath, title }),
+
+  resolveCatchupStream: (params: {
+    channelId: string;
+    cmd: string;
+    startTs: number;
+    endTs: number;
+    title: string;
+    forceVlc?: boolean;
+  }) =>
+    invoke<PlaybackResolution>('resolve_catchup_stream', {
+      channelId: params.channelId,
+      cmd: params.cmd,
+      startTs: params.startTs,
+      endTs: params.endTs,
+      title: params.title,
+      forceVlc: params.forceVlc ?? null,
+    }),
+
+  getFavorites: (portalId?: string | null) =>
+    invoke<FavoriteItem[]>('get_favorites', { portalId: portalId ?? null }),
+
+  getCategoryPrefs: (portalId: string, section: 'live' | 'vod' | 'series') =>
+    invoke<CategoryPref[]>('get_category_prefs', { portalId, section }),
+
+  saveCategoryPrefs: (
+    portalId: string,
+    section: 'live' | 'vod' | 'series',
+    prefs: CategoryPref[]
+  ) => invoke<CategoryPref[]>('save_category_prefs', { portalId, section, prefs }),
+
+  hasParentalPin: () => invoke<boolean>('has_parental_pin'),
+
+  setParentalPin: (pin: string) => invoke<void>('set_parental_pin', { pin }),
+
+  verifyParentalPin: (pin: string) => invoke<boolean>('verify_parental_pin', { pin }),
+
+  clearParentalPin: (pin: string) => invoke<boolean>('clear_parental_pin', { pin }),
+
+  getWatchProgress: (portalId: string) =>
+    invoke<WatchProgressEntry[]>('get_watch_progress', { portalId }),
+
+  upsertWatchProgress: (entry: WatchProgressEntry) =>
+    invoke<WatchProgressEntry[]>('upsert_watch_progress', { entry }),
+
+  removeWatchProgress: (portalId: string, itemId: string, mediaType: 'vod' | 'episode') =>
+    invoke<WatchProgressEntry[]>('remove_watch_progress', { portalId, itemId, mediaType }),
+
+  toggleWatchedStatus: (params: {
+    portalId: string;
+    itemId: string;
+    mediaType: 'vod' | 'episode';
+    seriesId?: string | null;
+    seasonNum?: number | null;
+    episodeNum?: number | null;
+    title: string;
+    poster?: string | null;
+    cmd: string;
+    completed: boolean;
+  }) =>
+    invoke<WatchProgressEntry[]>('toggle_watched_status', {
+      portalId: params.portalId,
+      itemId: params.itemId,
+      mediaType: params.mediaType,
+      seriesId: params.seriesId ?? null,
+      seasonNum: params.seasonNum ?? null,
+      episodeNum: params.episodeNum ?? null,
+      title: params.title,
+      poster: params.poster ?? null,
+      cmd: params.cmd,
+      completed: params.completed,
+    }),
 };
 
 export function formatOffsetLabel(minutes: number): string {
@@ -246,4 +350,36 @@ export function formatOffsetLabel(minutes: number): string {
   const hrs = Math.floor(abs / 60);
   const mins = abs % 60;
   return mins === 0 ? `${sign}${hrs}h` : `${sign}${hrs}h${mins}m`;
+}
+
+const ADULT_CATEGORY_RE = /\b(adult|xxx|18\+|erotic|porn)\b/i;
+
+export function applyCategoryPrefsFrontend(
+  categories: CategoryItem[],
+  prefs: CategoryPref[]
+): CategoryItem[] {
+  if (prefs.length === 0) return categories;
+  const prefMap = new Map(prefs.map((p) => [p.category_id, p]));
+  return categories
+    .map((c, idx) => ({ c, idx, pref: prefMap.get(c.id) }))
+    .filter((entry) => entry.c.id === '*' || !entry.pref?.hidden)
+    .sort((a, b) => {
+      if (a.c.id === '*') return -1;
+      if (b.c.id === '*') return 1;
+      const oa = a.pref?.sort_order ?? 100000 + a.idx;
+      const ob = b.pref?.sort_order ?? 100000 + b.idx;
+      return oa - ob || a.idx - b.idx;
+    })
+    .map((entry) => entry.c);
+}
+
+export function isCategoryPinProtected(
+  category: CategoryItem,
+  prefs: CategoryPref[],
+  pinEnabled: boolean
+): boolean {
+  if (!pinEnabled || category.id === '*') return false;
+  const pref = prefs.find((p) => p.category_id === category.id);
+  if (pref) return pref.pin_protected;
+  return ADULT_CATEGORY_RE.test(category.title);
 }

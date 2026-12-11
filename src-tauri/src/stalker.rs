@@ -401,12 +401,17 @@ pub async fn authenticate_portal(
 
     let session = ActiveSession {
         portal_id: portal.id.clone(),
+        provider_type: crate::models::ProviderType::Stalker,
         api_endpoint: api_endpoint.clone(),
         referer_url: referer,
         base_host,
         mac_address: mac,
         stb_model,
         token,
+        username: None,
+        password: None,
+        m3u_source: None,
+        xmltv_url: None,
         sn: portal
             .sn
             .as_deref()
@@ -443,21 +448,46 @@ pub async fn authenticate_portal(
         _ => false,
     };
 
-    let (status_raw, blocked_raw, msg_str, error_str, expires_at, tariff_plan) =
-        if let Some(js) = js_opt {
-            let st = val_as_opt_string(js, "status");
-            let bl = val_as_string(js, "blocked");
-            let msg = val_as_string(js, "msg");
-            let err = val_as_string(js, "error");
-            let exp = val_as_opt_string(js, "expire_billing_date")
-                .or_else(|| val_as_opt_string(js, "end_date"))
-                .filter(|s| s != "0000-00-00 00:00:00" && s != "0000-00-00");
-            let tariff = val_as_opt_string(js, "tariff_plan_name")
-                .or_else(|| val_as_opt_string(js, "tariff_id"));
-            (st, bl, msg, err, exp, tariff)
-        } else {
-            (None, String::new(), String::new(), String::new(), None, None)
-        };
+    let (
+        status_raw,
+        blocked_raw,
+        msg_str,
+        error_str,
+        expires_at,
+        tariff_plan,
+        max_connections,
+        active_connections,
+        timezone,
+    ) = if let Some(js) = js_opt {
+        let st = val_as_opt_string(js, "status");
+        let bl = val_as_string(js, "blocked");
+        let msg = val_as_string(js, "msg");
+        let err = val_as_string(js, "error");
+        let exp = val_as_opt_string(js, "expire_billing_date")
+            .or_else(|| val_as_opt_string(js, "end_date"))
+            .filter(|s| s != "0000-00-00 00:00:00" && s != "0000-00-00");
+        let tariff = val_as_opt_string(js, "tariff_plan_name")
+            .or_else(|| val_as_opt_string(js, "tariff_id"));
+        let max_conn = val_as_opt_string(js, "max_online")
+            .or_else(|| val_as_opt_string(js, "max_connections"));
+        let act_conn = val_as_opt_string(js, "active_connections")
+            .or_else(|| val_as_opt_string(js, "online"));
+        let tz = val_as_opt_string(js, "default_timezone")
+            .or_else(|| val_as_opt_string(js, "timezone"));
+        (st, bl, msg, err, exp, tariff, max_conn, act_conn, tz)
+    } else {
+        (
+            None,
+            String::new(),
+            String::new(),
+            String::new(),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+    };
 
     // Standard Stalker: status 0 = active, status 1 = blocked (or vice-versa on forks).
     // Only treat status == 2 or blocked == "1" as explicit status rejection.
@@ -489,6 +519,12 @@ pub async fn authenticate_portal(
                     expires_at,
                     tariff_plan,
                     resolved_endpoint: api_endpoint,
+                    max_connections,
+                    active_connections,
+                    timezone,
+                    channel_count: None,
+                    group_count: None,
+                    http_status: Some(profile_http_status),
                 };
                 return Ok((session, account_status));
             }
@@ -541,6 +577,12 @@ pub async fn authenticate_portal(
         expires_at,
         tariff_plan,
         resolved_endpoint: api_endpoint,
+        max_connections,
+        active_connections,
+        timezone,
+        channel_count: None,
+        group_count: None,
+        http_status: Some(profile_http_status),
     };
 
     Ok((session, account_status))
@@ -761,7 +803,20 @@ fn parse_single_channel(item: &Value, base_host: &str) -> Option<ChannelItem> {
     let category_id = val_as_string(item, "tv_genre_id");
     let cmd = extract_preferred_cmd(item);
     let logo = val_as_opt_string(item, "logo").map(|l| resolve_asset_url(&l, base_host));
-    let has_archive = val_as_i64(item, "enable_tv_archive") == 1;
+    let enable_archive = val_as_i64(item, "enable_tv_archive") == 1
+        || val_as_i64(item, "tv_archive") == 1
+        || val_as_string(item, "enable_tv_archive").eq_ignore_ascii_case("true")
+        || val_as_string(item, "tv_archive").eq_ignore_ascii_case("true");
+    let archive_dur = {
+        let dur = val_as_i64(item, "tv_archive_duration");
+        if dur > 0 {
+            Some(dur)
+        } else if enable_archive {
+            Some(168) // default 7 days (168 hours) if portal omits duration
+        } else {
+            None
+        }
+    };
 
     Some(ChannelItem {
         id,
@@ -770,7 +825,8 @@ fn parse_single_channel(item: &Value, base_host: &str) -> Option<ChannelItem> {
         logo,
         category_id,
         cmd,
-        has_archive,
+        has_archive: enable_archive,
+        archive_duration_hours: archive_dur,
     })
 }
 
@@ -1374,6 +1430,73 @@ pub async fn resolve_stream_link(
         }
         CreateLinkOutcome::Failed(e) => Err(e),
     }
+}
+
+pub async fn resolve_archive_stream_link(
+    client: &reqwest::Client,
+    session: &ActiveSession,
+    channel_id: &str,
+    cmd: &str,
+    start_ts: i64,
+    end_ts: i64,
+) -> Result<(String, Option<ActiveSession>), StalkerError> {
+    let start_str = start_ts.to_string();
+    let end_str = end_ts.to_string();
+    let duration_mins = ((end_ts - start_ts).max(60) / 60).to_string();
+
+    // Try type=tv_archive&action=create_link first
+    if let Ok(js) = stalker_get(
+        client,
+        session,
+        &[
+            ("type", "tv_archive"),
+            ("action", "create_link"),
+            ("cmd", cmd),
+            ("ch_id", channel_id),
+            ("from", &start_str),
+            ("to", &end_str),
+            ("duration", &duration_mins),
+        ],
+    )
+    .await
+    {
+        let raw_cmd = js
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| val_as_string(&js, "cmd"));
+        let stripped = strip_ffmpeg_prefix(&raw_cmd);
+        if is_playable_url(&stripped) && !is_localhost_url(&stripped) {
+            return Ok((recover_empty_stream_param(&stripped, cmd, Some(channel_id)), None));
+        }
+    }
+
+    // Fallback: type=itv&action=create_link with mark_archive=1
+    if let Ok(js) = stalker_get(
+        client,
+        session,
+        &[
+            ("type", "itv"),
+            ("action", "create_link"),
+            ("cmd", cmd),
+            ("mark_archive", "1"),
+            ("from", &start_str),
+            ("to", &end_str),
+        ],
+    )
+    .await
+    {
+        let raw_cmd = js
+            .as_str()
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| val_as_string(&js, "cmd"));
+        let stripped = strip_ffmpeg_prefix(&raw_cmd);
+        if is_playable_url(&stripped) && !is_localhost_url(&stripped) {
+            return Ok((recover_empty_stream_param(&stripped, cmd, Some(channel_id)), None));
+        }
+    }
+
+    // Final fallback to standard resolve_stream_link
+    resolve_stream_link(client, session, "itv", cmd, Some(channel_id), None).await
 }
 
 fn is_playable_url(s: &str) -> bool {
