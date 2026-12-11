@@ -1,11 +1,11 @@
 ﻿{
-    "platforms":  {
-                      "windows-x86_64":  {
-                                             "signature":  "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUZkc4SkFpYzA0YjhobDFOc1VIaWVHZkxVazBKcTd2Q0JRTXBPbkpSL1E1bGtRMXFJV0xsSmdIRFBiMEw1bG9DUHhXakk3aHdnakRKL2dwVHFMc0g3RnR2UWpzclViUlFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDA3Nzg5CWZpbGU6U3RhbGtlclB1bHNlXzEuMC4wX3g2NF9lbi1VUy5tc2kJdmVyc2lvbjoxLjAuMAoyQ0ZjQkg0VWJkWTBlSHpCUGdQaENXVXhMNHByaXdsUWsyUmxJam5ZWDVkN08wTktXY3FxODhBSmhMd3hZMEtwRVZVb1Y3cFpPNkJydHNvNVdJWXpEUT09Cg==",
-                                             "url":  "https://github.com/MalekLangar/stalker-pulse/releases/download/v1.1.0/StalkerPulse_1.1.0_x64_en-US.msi"
-                                         }
-                  },
-    "pub_date":  "2026-12-11T17:18:19Z",
-    "version":  "1.1.0",
-    "notes":  "Stalker Pulse v1.1.0 release"
+  "version": "1.1.0",
+  "notes": "Stalker Pulse v1.1.0 — Multi-Source, DVR Recording & Catch-Up",
+  "pub_date": "2026-12-11T18:00:00Z",
+  "platforms": {
+    "windows-x86_64": {
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVUZkc4SkFpYzA0YjNoVWhDQ3hjQUM2WlZrQ3pHYjh3c0Z0NXdoZFBpS2dwa0d3SUpFK1ZBNExVRnh1VkdKeU9KazhPclR6Q1VHSVRZTldlSUcwMlpxL0s2U3JOVDloQXdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk3MDA5MjcwCWZpbGU6U3RhbGtlclB1bHNlXzEuMS4wX3g2NF9lbi1VUy5tc2kJdmVyc2lvbjoxLjEuMApxY2QvbW1JZDVQaFZyNjJBaG0wL21YMTZCdU9pTWVEMW0wTTZHb0ZxRnZpNzhoRWFVR1Y2ek5Lam9lV3g5dng4bm9idTdIaGRkVTJqYW1pN3IybVpCdz09Cg==",
+      "url": "https://github.com/MalekLangar/stalker-pulse/releases/download/v1.1.0/StalkerPulse_1.1.0_x64_en-US.msi"
+    }
+  }
 }
