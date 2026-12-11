@@ -121,4 +121,6 @@ The compiled installer is generated at `src-tauri/target/release/bundle/msi/`.
 
 ## License
 
-This project is open-source software. See the [LICENSE](LICENSE) file in this repository for details.
+Copyright © 2026 **Malek Langar**. All rights reserved.
+
+Stalker Pulse is **free for private, personal, non-commercial use only**. Commercial use, redistribution, rebranding, or monetization of this software or its source code is strictly prohibited without a commercial license from the author. See the [LICENSE](LICENSE) file for full terms.
