@@ -43,8 +43,8 @@
 ## Installation
 
 ### 1. Download Stalker Pulse
-1. Go to the [Latest Release](https://github.com/MalekLangar/stalker-pulse/releases/latest) page.
-2. Download the Windows installer (`StalkerPulse_1.1.0_x64_en-US.msi`).
+1. Go to the [Releases](https://github.com/MalekLangar/stalker-pulse/releases) page.
+2. Under the latest version, download the Windows installer (`StalkerPulse_1.1.0_x64_en-US.msi`).
 3. Run the `.msi` installer to install Stalker Pulse.
 
 > **Windows SmartScreen Notice:** Because this open-source release is not signed with a commercial EV code-signing certificate, Windows SmartScreen may display an *"Unknown publisher"* prompt. Click **More info → Run anyway** to proceed.
