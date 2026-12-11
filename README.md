@@ -43,7 +43,7 @@
 ## Installation
 
 ### 1. Download Stalker Pulse
-1. Go to the [Releases]](https://github.com/MalekLangar/stalker-iptv-player/releases) page.
+1. Go to the [Releases](https://github.com/MalekLangar/stalker-iptv-player/releases) page.
 2. Under the latest version, download the Windows installer (`StalkerPulse_1.1.0_x64_en-US.msi`).
 3. Run the `.msi` installer to install Stalker Pulse.
 
