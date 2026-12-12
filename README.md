@@ -106,13 +106,14 @@ The compiled installer is generated at `src-tauri/target/release/bundle/msi/`.
 
 ## Roadmap
 
+* [ ] **Microsoft Store & `winget` Release:** Official Microsoft Store `.msix` distribution (with zero SmartScreen warnings) alongside Windows Package Manager (`winget`) support.
+* [ ] **Embedded `libmpv` Built-In Player:** Native, hardware-accelerated video playback rendered directly inside the main window via `libmpv` for instant channel zapping, full codec support, and seamless OSD controls.
 * [ ] **Multi-View / Sports Wall:** Tile 2 to 4 simultaneous borderless VLC/`mpv` windows in a grid.
 * [ ] **Scheduled EPG Recordings & `.mp4` Remux:** Schedule future recordings from the EPG with optional `ffmpeg` remuxing.
 * [ ] **Stream Watchdog & Failover:** Automatic stream freeze recovery and backup channel switching.
 * [ ] **Global Command Palette (`Ctrl+K`):** Unified fuzzy search across Live TV, VOD, Series, and EPG schedules across all sources.
 * [ ] **TMDB Enrichment & Subtitles:** Automatic movie/series metadata, trailers, and `.srt` subtitle loading.
 * [ ] **Encrypted Configuration Backup:** Portable export/import of portals, favorites, categories, and settings.
-
 ---
 
 ## Disclaimer
