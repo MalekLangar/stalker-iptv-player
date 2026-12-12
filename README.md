@@ -124,3 +124,17 @@ The compiled installer is generated at `src-tauri/target/release/bundle/msi/`.
 Copyright © 2026 **Malek Langar**. All rights reserved.
 
 Stalker Pulse is **free for private, personal, non-commercial use only**. Commercial use, redistribution, rebranding, or monetization of this software or its source code is strictly prohibited without a commercial license from the author. See the [LICENSE](LICENSE) file for full terms.
+
+# Privacy Policy — StalkerPulse IPTV
+
+**Last updated:** December 2026
+
+StalkerPulse IPTV is designed with privacy in mind. All portal credentials, playlists, favorites, watch history, and DVR recordings are stored locally on your device and are never transmitted to the developer.
+
+## Data Collection
+- **Personal Information:** StalkerPulse IPTV does not collect, store, or share your name, email address, IP address, or IPTV portal credentials.
+- **Streaming Connections:** Your device connects directly to the IPTV servers you configure.
+- **Third-Party Advertising:** If banner advertisements are displayed, third-party ad providers may process basic non-personal technical data (such as device type, approximate region, and ad impressions) in accordance with their respective privacy policies.
+
+## Contact
+For privacy questions, open an issue at https://github.com/MalekLangar/stalker-iptv-player/issues.
