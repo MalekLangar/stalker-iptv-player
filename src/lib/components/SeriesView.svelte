@@ -17,6 +17,7 @@
     Unlock,
     CheckCircle2,
     SkipForward,
+    Download,
   } from 'lucide-svelte';
   import {
     api,
@@ -41,6 +42,8 @@
   import CategoryManagerModal from './CategoryManagerModal.svelte';
   import PinModal from './PinModal.svelte';
   import ContinueWatchingShelf from './ContinueWatchingShelf.svelte';
+  import DownloadButton from './DownloadButton.svelte';
+  import { downloadsStore } from '../downloads.svelte';
 
   interface Props {
     portal: PortalProfile;
@@ -120,9 +123,30 @@
     episodes.find((ep) => !watchedEpisodeIds.has(ep.id)) ?? episodes[0] ?? null
   );
 
+  let seasonDownloadSummary = $derived.by(() => {
+    const total = episodes.length;
+    if (total === 0) return { total: 0, completed: 0, active: 0 };
+    let completed = 0;
+    let active = 0;
+    for (const ep of episodes) {
+      const dl = downloadsStore.findForMedia(portal.id, 'episode', ep.id);
+      if (!dl) continue;
+      if (dl.status === 'completed') completed += 1;
+      else if (
+        dl.status === 'downloading' ||
+        dl.status === 'queued' ||
+        dl.status === 'waiting_for_playback'
+      ) {
+        active += 1;
+      }
+    }
+    return { total, completed, active };
+  });
+
   $effect(() => {
     const _pid = portal.id;
     untrack(() => {
+      void downloadsStore.init();
       initSeries();
     });
   });
@@ -567,12 +591,35 @@
       const existingProgress = watchProgress.find(
         (w) => w.media_type === 'episode' && w.item_id === ep.id
       );
-      const res = await api.playEpisode({
-        episode: ep,
-        title: fullTitle,
-        poster: selectedSeries.poster,
-        forceVlc,
-      });
+      const savedResume =
+        existingProgress && !existingProgress.completed && existingProgress.position_secs > 5
+          ? existingProgress.position_secs
+          : undefined;
+      const downloaded = downloadsStore.findForMedia(portal.id, 'episode', ep.id);
+
+      let res = null;
+      if (downloaded?.status === 'completed' && downloaded.filePath) {
+        try {
+          res = await api.playLocalMedia({
+            filePath: downloaded.filePath,
+            title: fullTitle,
+            forceVlc,
+            resumeSecs: savedResume,
+          });
+        } catch {
+          res = null;
+        }
+      }
+
+      if (!res) {
+        res = await api.playEpisode({
+          episode: ep,
+          title: fullTitle,
+          poster: selectedSeries.poster,
+          forceVlc,
+        });
+      }
+
       if (res.launched_vlc) {
         onNotify(`Playing "${fullTitle}" in external player`);
         if (!existingProgress || existingProgress.position_secs <= 5) {
@@ -580,11 +627,7 @@
         }
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
-        miniPlayerStartSecs =
-          res.resume_position_secs ??
-          (existingProgress && !existingProgress.completed && existingProgress.position_secs > 5
-            ? existingProgress.position_secs
-            : 0);
+        miniPlayerStartSecs = res.resume_position_secs ?? savedResume ?? 0;
         miniPlayerTitle = res.title;
         miniPlayerUrl = res.proxy_url;
       }
@@ -592,6 +635,59 @@
       onNotify(String(err), true);
     } finally {
       playbackBusy = false;
+    }
+  }
+
+  async function enqueueEpisodeDownload(ep: EpisodeItem) {
+    if (!selectedSeries) return;
+    const seasonNum = parseSeasonNum(activeSeason) ?? 1;
+    try {
+      await downloadsStore.enqueue({
+        mediaType: 'episode',
+        mediaId: ep.id,
+        title: ep.title,
+        seriesName: selectedSeries.name,
+        seasonNumber: seasonNum,
+        episodeNumber: ep.episode_number,
+        posterUrl: selectedSeries.poster,
+        sourceId: portal.id,
+        streamCmdOrUrl: ep.cmd,
+        episodeMeta: ep,
+      });
+      onNotify(`Queued "${selectedSeries.name} - E${ep.episode_number}" for offline download`);
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
+  async function enqueueSeasonDownload() {
+    if (!selectedSeries || episodes.length === 0) return;
+    const seasonNum = parseSeasonNum(activeSeason) ?? 1;
+    try {
+      const descriptors = episodes.map((ep) => ({
+        episodeId: ep.id,
+        sourceId: portal.id,
+        seriesId: selectedSeries!.id,
+        seriesName: selectedSeries!.name,
+        seasonNumber: seasonNum,
+        episodeNumber: ep.episode_number,
+        episodeTitle: ep.title,
+        posterUrl: selectedSeries!.poster,
+        streamCmdOrUrl: ep.cmd,
+        episodeMeta: ep,
+      }));
+      const res = await downloadsStore.enqueueSeason(descriptors);
+      if (res.queuedCount > 0) {
+        onNotify(
+          `Queued ${res.queuedCount} episode${res.queuedCount === 1 ? '' : 's'} for offline download${
+            res.skippedCount > 0 ? ` (${res.skippedCount} skipped)` : ''
+          }`
+        );
+      } else {
+        onNotify('All episodes in this season are already downloaded or queued.');
+      }
+    } catch (err) {
+      onNotify(String(err), true);
     }
   }
 
@@ -761,16 +857,46 @@
               {/if}
             </span>
 
-            {#if nextUnwatchedEpisode}
-              <button
-                type="button"
-                onclick={() => nextUnwatchedEpisode && playEpisode(nextUnwatchedEpisode)}
-                class="flex items-center gap-1.5 rounded-lg bg-accent-500/20 px-3 py-1 text-xs font-semibold text-accent-300 hover:bg-accent-500 hover:text-white"
-              >
-                <SkipForward class="h-3.5 w-3.5" />
-                Next Episode (E{nextUnwatchedEpisode.episode_number})
-              </button>
-            {/if}
+            <div class="flex items-center gap-2">
+              {#if !loadingEpisodes && episodes.length > 0}
+                {#if seasonDownloadSummary.completed === seasonDownloadSummary.total}
+                  <span class="flex items-center gap-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-1 text-xs font-semibold text-emerald-300">
+                    <CheckCircle2 class="h-3.5 w-3.5" />
+                    Season Downloaded
+                  </span>
+                {:else if seasonDownloadSummary.active > 0}
+                  <button
+                    type="button"
+                    onclick={enqueueSeasonDownload}
+                    title="Download remaining episodes in this season"
+                    class="flex items-center gap-1.5 rounded-lg border border-accent-500/40 bg-accent-500/15 px-3 py-1 text-xs font-semibold text-accent-300 hover:bg-accent-500/25"
+                  >
+                    <Loader2 class="h-3.5 w-3.5 animate-spin" />
+                    Downloading Season ({seasonDownloadSummary.completed}/{seasonDownloadSummary.total})
+                  </button>
+                {:else}
+                  <button
+                    type="button"
+                    onclick={enqueueSeasonDownload}
+                    class="flex items-center gap-1.5 rounded-lg border border-surface-700 bg-surface-850 px-3 py-1 text-xs font-semibold text-slate-200 hover:border-accent-500/50 hover:text-white"
+                  >
+                    <Download class="h-3.5 w-3.5 text-accent-400" />
+                    Download Season ({seasonDownloadSummary.total})
+                  </button>
+                {/if}
+              {/if}
+
+              {#if nextUnwatchedEpisode}
+                <button
+                  type="button"
+                  onclick={() => nextUnwatchedEpisode && playEpisode(nextUnwatchedEpisode)}
+                  class="flex items-center gap-1.5 rounded-lg bg-accent-500/20 px-3 py-1 text-xs font-semibold text-accent-300 hover:bg-accent-500 hover:text-white"
+                >
+                  <SkipForward class="h-3.5 w-3.5" />
+                  Next Episode (E{nextUnwatchedEpisode.episode_number})
+                </button>
+              {/if}
+            </div>
           </div>
 
           <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-1.5 pr-1">
@@ -859,6 +985,14 @@
                     >
                       <Play class="h-3 w-3" /> Built-in
                     </button>
+                    <DownloadButton
+                      compact={true}
+                      item={downloadsStore.findForMedia(portal.id, 'episode', ep.id)}
+                      onDownload={() => enqueueEpisodeDownload(ep)}
+                      onPause={(id) => downloadsStore.pause(id)}
+                      onResume={(id) => downloadsStore.resume(id)}
+                      onPlayOffline={() => playEpisode(ep)}
+                    />
                   </div>
                 </div>
               {/each}

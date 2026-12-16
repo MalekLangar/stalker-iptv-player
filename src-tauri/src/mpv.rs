@@ -8,7 +8,7 @@ use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::sync::RwLock;
+use tokio::sync::{watch, RwLock};
 
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
@@ -555,6 +555,7 @@ pub struct MpvManager {
     instance: Mutex<Option<Arc<MpvInstance>>>,
     latest_state: Arc<RwLock<MpvPlaybackState>>,
     pending_resume_secs: Arc<Mutex<Option<f64>>>,
+    playback_active_tx: watch::Sender<bool>,
     child_hwnd: AtomicIsize,
     bounds: Mutex<Option<MpvBounds>>,
     visible: AtomicBool,
@@ -578,14 +579,24 @@ impl Drop for MpvManager {
 
 impl MpvManager {
     pub fn new() -> Self {
+        let (playback_active_tx, _) = watch::channel(false);
         Self {
             instance: Mutex::new(None),
             latest_state: Arc::new(RwLock::new(MpvPlaybackState::default())),
             pending_resume_secs: Arc::new(Mutex::new(None)),
+            playback_active_tx,
             child_hwnd: AtomicIsize::new(0),
             bounds: Mutex::new(None),
             visible: AtomicBool::new(false),
         }
+    }
+
+    pub fn is_playback_active(&self) -> bool {
+        *self.playback_active_tx.borrow()
+    }
+
+    pub fn subscribe_playback_active(&self) -> watch::Receiver<bool> {
+        self.playback_active_tx.subscribe()
     }
 
     async fn ensure_initialized(&self, app: &AppHandle) -> Result<Arc<MpvInstance>, String> {
@@ -674,6 +685,7 @@ impl MpvManager {
     fn spawn_event_loop(&self, app: AppHandle, instance: Arc<MpvInstance>) {
         let state_store = Arc::clone(&self.latest_state);
         let pending_resume = Arc::clone(&self.pending_resume_secs);
+        let playback_tx = self.playback_active_tx.clone();
         let _ = std::thread::Builder::new()
             .name("mpv-event-loop".to_string())
             .spawn(move || {
@@ -727,6 +739,7 @@ impl MpvManager {
                     }
 
                     let is_active = snapshot.active;
+                    let _ = playback_tx.send(is_active);
 
                     if let Ok(mut guard) = state_store.try_write() {
                         *guard = snapshot.clone();
@@ -1021,6 +1034,7 @@ pub async fn mpv_play(
     instance.set_property_flag("pause", false)?;
     instance.command(&["loadfile", trimmed, "replace"])?;
     let _ = instance.set_property_flag("pause", false);
+    let _ = mpv.playback_active_tx.send(true);
 
     Ok(sync_and_emit_state(&app, &mpv, &instance).await)
 }
@@ -1135,6 +1149,7 @@ pub async fn mpv_stop(
     mpv: State<'_, Arc<MpvManager>>,
 ) -> Result<(), String> {
     let _ = mpv.apply_window_visibility(&app, false);
+    let _ = mpv.playback_active_tx.send(false);
     if let Ok(instance) = mpv.get_active_instance() {
         let _ = instance.command(&["stop"]);
         let mut snapshot = instance.snapshot_state();

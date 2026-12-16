@@ -289,3 +289,73 @@ export interface MpvPlaybackState {
   hwdec_current: string | null;
   error: string | null;
 }
+
+export type DownloadStatus =
+  | 'queued'
+  | 'waiting_for_playback'
+  | 'downloading'
+  | 'paused'
+  | 'completed'
+  | 'failed'
+  | 'cancelled';
+export type DownloadMediaType = 'movie' | 'episode';
+
+export interface SeasonEpisodeDescriptor {
+  episodeId: string;
+  sourceId: string;
+  seriesId: string;
+  seriesName: string;
+  seasonNumber: number;
+  episodeNumber: number;
+  episodeTitle: string;
+  posterUrl?: string | null;
+  streamCmdOrUrl: string;
+  episodeMeta?: EpisodeItem | null;
+}
+
+export interface SeasonEnqueueResult {
+  queuedCount: number;
+  skippedCount: number;
+}
+
+export interface DownloadItem {
+  id: string;
+  mediaType: DownloadMediaType;
+  mediaId: string;
+  title: string;
+  seriesName?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  posterUrl?: string | null;
+  sourceId: string;
+  streamCmdOrUrl: string;
+  episodeMeta?: EpisodeItem | null;
+  filePath: string;
+  bytesDownloaded: number;
+  totalBytes: number;
+  status: DownloadStatus;
+  errorMessage?: string | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DownloadProgressEvent {
+  id: string;
+  bytesDownloaded: number;
+  totalBytes: number;
+  speedBps: number;
+  status: DownloadStatus;
+}
+
+export interface DownloadEnqueueRequest {
+  mediaType: DownloadMediaType;
+  mediaId: string;
+  title: string;
+  seriesName?: string | null;
+  seasonNumber?: number | null;
+  episodeNumber?: number | null;
+  posterUrl?: string | null;
+  sourceId: string;
+  streamCmdOrUrl: string;
+  episodeMeta?: EpisodeItem | null;
+}

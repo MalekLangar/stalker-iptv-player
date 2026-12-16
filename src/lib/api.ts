@@ -5,6 +5,8 @@ import type {
   CategoryPref,
   ChannelEpgSummary,
   ConnectionDiagnostic,
+  DownloadEnqueueRequest,
+  DownloadItem,
   EpisodeItem,
   FavoriteItem,
   MpvBounds,
@@ -17,6 +19,8 @@ import type {
   PortalProfile,
   ProviderType,
   RecordingEntry,
+  SeasonEnqueueResult,
+  SeasonEpisodeDescriptor,
   SeasonItem,
   VlcStatus,
   WatchProgressEntry,
@@ -378,6 +382,46 @@ export const api = {
     }),
 
   mpvSetVisible: (visible: boolean) => invoke<void>('mpv_set_visible', { visible }),
+
+  playLocalMedia: (params: {
+    filePath: string;
+    title: string;
+    forceVlc?: boolean;
+    resumeSecs?: number;
+  }) =>
+    invoke<PlaybackResolution>('play_local_media', {
+      filePath: params.filePath,
+      title: params.title,
+      forceVlc: params.forceVlc ?? null,
+      resumeSecs: params.resumeSecs ?? null,
+    }),
+
+  vodDownloadEnqueue: (req: DownloadEnqueueRequest) =>
+    invoke<DownloadItem>('vod_download_enqueue', { req }),
+
+  vodDownloadEnqueueSeason: (episodes: SeasonEpisodeDescriptor[]) =>
+    invoke<SeasonEnqueueResult>('vod_download_enqueue_season', { episodes }),
+
+  vodDownloadPauseSeason: (sourceId: string, seriesName: string, seasonNumber: number) =>
+    invoke<void>('vod_download_pause_season', { sourceId, seriesName, seasonNumber }),
+
+  vodDownloadResumeSeason: (sourceId: string, seriesName: string, seasonNumber: number) =>
+    invoke<void>('vod_download_resume_season', { sourceId, seriesName, seasonNumber }),
+
+  vodDownloadCancelSeason: (sourceId: string, seriesName: string, seasonNumber: number) =>
+    invoke<void>('vod_download_cancel_season', { sourceId, seriesName, seasonNumber }),
+
+  vodDownloadPause: (id: string) => invoke<void>('vod_download_pause', { id }),
+
+  vodDownloadResume: (id: string) => invoke<void>('vod_download_resume', { id }),
+
+  vodDownloadCancel: (id: string) => invoke<void>('vod_download_cancel', { id }),
+
+  vodDownloadList: () => invoke<DownloadItem[]>('vod_download_list'),
+
+  vodDownloadDelete: (id: string) => invoke<void>('vod_download_delete', { id }),
+
+  openDownloadsFolder: () => invoke<void>('open_downloads_folder'),
 };
 
 export function parseExpiryTimestampMs(expiresAt: string | null | undefined): number | null {

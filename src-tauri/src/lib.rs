@@ -1,4 +1,5 @@
 pub mod commands;
+pub mod downloads;
 pub mod m3u;
 pub mod models;
 pub mod mpv;
@@ -9,6 +10,7 @@ pub mod storage;
 pub mod vlc;
 pub mod xtream;
 
+use downloads::DownloadManager;
 use mpv::MpvManager;
 use proxy::start_streaming_proxy;
 use state::AppState;
@@ -70,6 +72,7 @@ pub fn run() {
 
             app.manage(shared_state);
             app.manage(Arc::new(MpvManager::new()));
+            app.manage(DownloadManager::new(&app_data_dir));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -104,6 +107,7 @@ pub fn run() {
             commands::delete_recording,
             commands::open_recordings_folder,
             commands::play_recording,
+            commands::play_local_media,
             commands::resolve_catchup_stream,
             commands::get_favorites,
             commands::get_category_prefs,
@@ -116,6 +120,17 @@ pub fn run() {
             commands::upsert_watch_progress,
             commands::remove_watch_progress,
             commands::toggle_watched_status,
+            downloads::vod_download_enqueue,
+            downloads::vod_download_enqueue_season,
+            downloads::vod_download_pause_season,
+            downloads::vod_download_resume_season,
+            downloads::vod_download_cancel_season,
+            downloads::vod_download_pause,
+            downloads::vod_download_resume,
+            downloads::vod_download_cancel,
+            downloads::vod_download_list,
+            downloads::vod_download_delete,
+            downloads::open_downloads_folder,
             mpv::mpv_play,
             mpv::mpv_pause_toggle,
             mpv::mpv_seek,

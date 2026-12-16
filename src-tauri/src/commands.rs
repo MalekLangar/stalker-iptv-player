@@ -1782,6 +1782,69 @@ pub async fn play_recording(
 }
 
 #[tauri::command]
+pub async fn play_local_media(
+    state: State<'_, Arc<AppState>>,
+    file_path: String,
+    title: String,
+    force_vlc: Option<bool>,
+    resume_secs: Option<u64>,
+) -> Result<PlaybackResolution, String> {
+    if !std::path::Path::new(&file_path).exists() {
+        return Err("Downloaded file no longer exists on disk.".to_string());
+    }
+
+    let (target_player, custom_vlc_path) = {
+        let store = state.store.read().await;
+        let target = match force_vlc {
+            Some(true) => "vlc",
+            Some(false) => "built-in",
+            None => store.settings.resolved_default_player(),
+        };
+        (target, store.settings.vlc_custom_path.clone())
+    };
+
+    let mut launched_vlc = false;
+    let mut vlc_error = None;
+
+    if target_player == "vlc" {
+        match resolve_vlc_path(custom_vlc_path.as_deref()) {
+            Some(bin) => {
+                match spawn_vlc_detached(&bin, &file_path, "", &title, resume_secs) {
+                    Ok(()) => launched_vlc = true,
+                    Err(e) => vlc_error = Some(e),
+                }
+            }
+            None => {
+                vlc_error = Some(
+                    "VLC executable not found. Configure a custom VLC path in Settings.".into(),
+                );
+            }
+        }
+    } else if target_player == "mpv" {
+        match detect_mpv_executable() {
+            Some(bin) => {
+                match crate::vlc::spawn_mpv_detached(&bin, &file_path, "", &title, resume_secs) {
+                    Ok(()) => launched_vlc = true,
+                    Err(e) => vlc_error = Some(e),
+                }
+            }
+            None => {
+                vlc_error = Some("External mpv executable not found in PATH.".into());
+            }
+        }
+    }
+
+    Ok(PlaybackResolution {
+        proxy_url: file_path.clone(),
+        direct_url: file_path,
+        title,
+        launched_vlc,
+        vlc_error,
+        resume_position_secs: resume_secs,
+    })
+}
+
+#[tauri::command]
 pub async fn resolve_catchup_stream(
     state: State<'_, Arc<AppState>>,
     channel_id: String,

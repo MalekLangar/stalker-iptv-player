@@ -12,6 +12,7 @@
     Lock,
     Unlock,
     CheckCircle2,
+    Download,
   } from 'lucide-svelte';
   import {
     api,
@@ -33,6 +34,8 @@
   import MiniPlayer from './MiniPlayer.svelte';
   import CategoryManagerModal from './CategoryManagerModal.svelte';
   import PinModal from './PinModal.svelte';
+  import DownloadButton from './DownloadButton.svelte';
+  import { downloadsStore, downloadPct } from '../downloads.svelte';
   import ContinueWatchingShelf from './ContinueWatchingShelf.svelte';
 
   interface Props {
@@ -94,6 +97,7 @@
   $effect(() => {
     const _pid = portal.id;
     untrack(() => {
+      void downloadsStore.init();
       initVod();
     });
   });
@@ -408,14 +412,37 @@
       const existingProgress = watchProgress.find(
         (w) => w.media_type === 'vod' && w.item_id === movie.id
       );
-      const res = await api.playMedia({
-        mediaType: 'vod',
-        itemId: movie.id,
-        title: movie.name,
-        poster: movie.poster,
-        cmd: movie.cmd,
-        forceVlc,
-      });
+      const savedResume =
+        existingProgress && !existingProgress.completed && existingProgress.position_secs > 5
+          ? existingProgress.position_secs
+          : undefined;
+      const downloaded = downloadsStore.findForMedia(portal.id, 'movie', movie.id);
+
+      let res = null;
+      if (downloaded?.status === 'completed' && downloaded.filePath) {
+        try {
+          res = await api.playLocalMedia({
+            filePath: downloaded.filePath,
+            title: movie.name,
+            forceVlc,
+            resumeSecs: savedResume,
+          });
+        } catch {
+          res = null;
+        }
+      }
+
+      if (!res) {
+        res = await api.playMedia({
+          mediaType: 'vod',
+          itemId: movie.id,
+          title: movie.name,
+          poster: movie.poster,
+          cmd: movie.cmd,
+          forceVlc,
+        });
+      }
+
       if (res.launched_vlc) {
         onNotify(`Playing "${movie.name}" in external player`);
         if (!existingProgress || existingProgress.position_secs <= 5) {
@@ -423,11 +450,7 @@
         }
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
-        miniPlayerStartSecs =
-          res.resume_position_secs ??
-          (existingProgress && !existingProgress.completed && existingProgress.position_secs > 5
-            ? existingProgress.position_secs
-            : 0);
+        miniPlayerStartSecs = res.resume_position_secs ?? savedResume ?? 0;
         miniPlayerTitle = res.title;
         miniPlayerUrl = res.proxy_url;
       }
@@ -435,6 +458,22 @@
       onNotify(String(err), true);
     } finally {
       playbackBusy = false;
+    }
+  }
+
+  async function enqueueMovieDownload(movie: MediaItem) {
+    try {
+      await downloadsStore.enqueue({
+        mediaType: 'movie',
+        mediaId: movie.id,
+        title: movie.name,
+        posterUrl: movie.poster,
+        sourceId: portal.id,
+        streamCmdOrUrl: movie.cmd,
+      });
+      onNotify(`Queued "${movie.name}" for offline download`);
+    } catch (err) {
+      onNotify(String(err), true);
     }
   }
 
@@ -559,6 +598,7 @@
       {#snippet card(movie)}
         {#if movie}
           {@const poster = trackThumbnailUrl(movie.poster)}
+          {@const dl = downloadsStore.findForMedia(portal.id, 'movie', movie.id)}
           <button
             onclick={() => (selectedMovie = movie)}
             class="group flex h-full w-full flex-col overflow-hidden rounded-xl border border-surface-800 bg-surface-900 text-left hover:border-accent-500/60"
@@ -589,6 +629,19 @@
                   class="absolute right-2 top-2 rounded-md bg-black/80 px-1.5 py-0.5 font-mono text-[10px] font-bold text-amber-300"
                 >
                   ★ {movie.rating}
+                </span>
+              {/if}
+              {#if dl?.status === 'completed'}
+                <span
+                  class="absolute left-2 top-2 flex items-center gap-1 rounded-md bg-emerald-500/90 px-1.5 py-0.5 text-[10px] font-bold text-white shadow"
+                >
+                  <CheckCircle2 class="h-3 w-3" /> Offline
+                </span>
+              {:else if dl && (dl.status === 'downloading' || dl.status === 'queued')}
+                <span
+                  class="absolute left-2 top-2 flex items-center gap-1 rounded-md bg-accent-500/90 px-1.5 py-0.5 font-mono text-[10px] font-bold text-white shadow"
+                >
+                  <Download class="h-3 w-3" /> {downloadPct(dl)}%
                 </span>
               {/if}
             </div>
@@ -721,6 +774,13 @@
               >
                 <Play class="h-3.5 w-3.5" /> Play Built-in
               </button>
+              <DownloadButton
+                item={downloadsStore.findForMedia(portal.id, 'movie', selectedMovie.id)}
+                onDownload={() => selectedMovie && enqueueMovieDownload(selectedMovie)}
+                onPause={(id) => downloadsStore.pause(id)}
+                onResume={(id) => downloadsStore.resume(id)}
+                onPlayOffline={() => selectedMovie && playMovie(selectedMovie)}
+              />
               <button
                 onclick={() => selectedMovie && toggleFav(selectedMovie)}
                 class="flex items-center gap-1.5 rounded-xl border border-surface-700 px-3 py-2 text-xs font-medium {favoriteIds.has(
