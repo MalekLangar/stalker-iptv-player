@@ -109,12 +109,24 @@ fn val_i64(v: &Value, key: &str) -> i64 {
 
 pub fn format_unix_exp_date(raw: Option<&str>) -> Option<String> {
     let s = raw?.trim();
-    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("null") {
-        return Some("Unlimited".to_string());
+    if s.is_empty()
+        || s == "0"
+        || s == "-1"
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("unlimited")
+        || s.starts_with("0000-00-00")
+    {
+        return None;
     }
-    if let Ok(ts) = s.parse::<i64>() {
+    if let Ok(mut ts) = s.parse::<i64>() {
+        if ts <= 0 {
+            return None;
+        }
+        if ts >= 10_000_000_000 {
+            ts /= 1000;
+        }
         if let Some(dt) = DateTime::from_timestamp(ts, 0) {
-            return Some(dt.format("%Y-%m-%d %H:%M UTC").to_string());
+            return Some(dt.format("%Y-%m-%d %H:%M:%S UTC").to_string());
         }
     }
     Some(s.to_string())

@@ -71,6 +71,7 @@
   let selectedMovie: MediaItem | null = $state(null);
   let miniPlayerUrl: string | null = $state(null);
   let miniPlayerTitle = $state('');
+  let miniPlayerStartSecs = $state(0);
   let miniPlayerRef: ReturnType<typeof MiniPlayer> | undefined = $state();
   let gridRef: ReturnType<typeof VirtualGrid<MediaItem>> | undefined = $state();
 
@@ -282,6 +283,7 @@
       is_series: false,
     };
     selectedMovie = movie;
+    void playMovie(movie);
   }
 
   async function handleRemoveVodProgress(entry: WatchProgressEntry) {
@@ -393,7 +395,7 @@
 
   let playbackBusy = $state(false);
 
-  async function playMovie(movie: MediaItem, forceVlc: boolean) {
+  async function playMovie(movie: MediaItem, forceVlc?: boolean) {
     if (playbackBusy) return;
     playbackBusy = true;
     const wasPlaying = Boolean(miniPlayerUrl);
@@ -403,6 +405,9 @@
       await new Promise((resolve) => setTimeout(resolve, 40));
     }
     try {
+      const existingProgress = watchProgress.find(
+        (w) => w.media_type === 'vod' && w.item_id === movie.id
+      );
       const res = await api.playMedia({
         mediaType: 'vod',
         itemId: movie.id,
@@ -412,10 +417,17 @@
         forceVlc,
       });
       if (res.launched_vlc) {
-        onNotify(`Playing "${movie.name}" in VLC`);
-        recordVodProgress(movie, 1, 0, false);
+        onNotify(`Playing "${movie.name}" in external player`);
+        if (!existingProgress || existingProgress.position_secs <= 5) {
+          recordVodProgress(movie, 1, 0, false);
+        }
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
+        miniPlayerStartSecs =
+          res.resume_position_secs ??
+          (existingProgress && !existingProgress.completed && existingProgress.position_secs > 5
+            ? existingProgress.position_secs
+            : 0);
         miniPlayerTitle = res.title;
         miniPlayerUrl = res.proxy_url;
       }
@@ -633,6 +645,7 @@
           bind:this={miniPlayerRef}
           streamUrl={miniPlayerUrl}
           title={miniPlayerTitle}
+          startSecs={miniPlayerStartSecs}
           onOpenInVlc={() => selectedMovie && playMovie(selectedMovie, true)}
           onClose={() => (miniPlayerUrl = null)}
           onProgress={(pos, dur) => selectedMovie && recordVodProgress(selectedMovie, pos, dur)}
@@ -691,8 +704,14 @@
 
             <div class="flex flex-wrap items-center gap-2 pt-2">
               <button
-                onclick={() => selectedMovie && playMovie(selectedMovie, true)}
+                onclick={() => selectedMovie && playMovie(selectedMovie)}
                 class="flex items-center gap-1.5 rounded-xl bg-accent-500 px-4 py-2 text-xs font-semibold text-white hover:bg-accent-400"
+              >
+                <Play class="h-3.5 w-3.5" /> Play
+              </button>
+              <button
+                onclick={() => selectedMovie && playMovie(selectedMovie, true)}
+                class="flex items-center gap-1.5 rounded-xl border border-surface-700 bg-surface-850 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-surface-800"
               >
                 <ExternalLink class="h-3.5 w-3.5" /> Play in VLC
               </button>

@@ -130,6 +130,7 @@ pub fn spawn_vlc_detached(
     stream_url: &str,
     referer_url: &str,
     title: &str,
+    start_time_secs: Option<u64>,
 ) -> Result<(), String> {
     let sanitized_title = title.replace(['\n', '\r'], " ").trim().to_string();
     let normalized_referer = normalize_portal_referer(referer_url);
@@ -142,6 +143,9 @@ pub fn spawn_vlc_detached(
         args.push(format!("--http-referrer={normalized_referer}"));
     }
     args.push("--http-reconnect".to_string());
+    if let Some(secs) = start_time_secs.filter(|&s| s > 5) {
+        args.push(format!("--start-time={secs}"));
+    }
     if !sanitized_title.is_empty() {
         args.push(format!("--meta-title={sanitized_title}"));
     }
@@ -166,4 +170,49 @@ pub fn spawn_vlc_detached(
     cmd.spawn()
         .map(|_| ())
         .map_err(|e| format!("Failed to launch VLC ({vlc_bin}): {e}"))
+}
+
+pub fn spawn_mpv_detached(
+    mpv_bin: &str,
+    stream_url: &str,
+    referer_url: &str,
+    title: &str,
+    start_time_secs: Option<u64>,
+) -> Result<(), String> {
+    let sanitized_title = title.replace(['\n', '\r'], " ").trim().to_string();
+    let normalized_referer = normalize_portal_referer(referer_url);
+    let mut cmd = Command::new(mpv_bin);
+    let mut args = vec![
+        stream_url.to_string(),
+        "--hwdec=auto-safe".to_string(),
+        format!("--user-agent={MAG_USER_AGENT}"),
+    ];
+    if !normalized_referer.is_empty() {
+        args.push(format!("--referrer={normalized_referer}"));
+    }
+    if let Some(secs) = start_time_secs.filter(|&s| s > 5) {
+        args.push(format!("--start={secs}"));
+    }
+    if !sanitized_title.is_empty() {
+        args.push(format!("--force-media-title={sanitized_title}"));
+    }
+
+    for arg in &args {
+        cmd.arg(arg);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x00000200;
+        const DETACHED_PROCESS: u32 = 0x00000008;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS);
+    }
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Failed to launch MPV ({mpv_bin}): {e}"))
 }

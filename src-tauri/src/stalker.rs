@@ -5,7 +5,7 @@ use crate::models::{
 };
 use crate::proxy::percent_encode_component;
 use crate::state::ActiveSession;
-use chrono::{Local, NaiveDateTime, TimeZone, Utc};
+use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, REFERER, USER_AGENT};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -453,8 +453,8 @@ pub async fn authenticate_portal(
         blocked_raw,
         msg_str,
         error_str,
-        expires_at,
-        tariff_plan,
+        mut expires_at,
+        mut tariff_plan,
         max_connections,
         active_connections,
         timezone,
@@ -463,9 +463,7 @@ pub async fn authenticate_portal(
         let bl = val_as_string(js, "blocked");
         let msg = val_as_string(js, "msg");
         let err = val_as_string(js, "error");
-        let exp = val_as_opt_string(js, "expire_billing_date")
-            .or_else(|| val_as_opt_string(js, "end_date"))
-            .filter(|s| s != "0000-00-00 00:00:00" && s != "0000-00-00");
+        let exp = extract_stalker_expiry(js);
         let tariff = val_as_opt_string(js, "tariff_plan_name")
             .or_else(|| val_as_opt_string(js, "tariff_id"));
         let max_conn = val_as_opt_string(js, "max_online")
@@ -513,6 +511,18 @@ pub async fn authenticate_portal(
         // Fallback probe: if get_genres succeeds with valid channels/categories, still allow login
         if let Ok(cats) = fetch_live_categories(client, &session).await {
             if cats.len() > 1 {
+                if let Ok(main_js) = stalker_get(
+                    client,
+                    &session,
+                    &[("type", "account_info"), ("action", "get_main_info")],
+                )
+                .await
+                {
+                    expires_at = extract_stalker_expiry_from_both(js_opt, Some(&main_js));
+                    if tariff_plan.is_none() {
+                        tariff_plan = extract_tariff_plan(&main_js);
+                    }
+                }
                 let account_status = AccountStatus {
                     valid: true,
                     status_label: "Active (Verified via ITV)".into(),
@@ -571,6 +581,21 @@ pub async fn authenticate_portal(
         });
     }
 
+    // Always query `get_main_info` alongside `get_profile` so we inspect every real
+    // subscription expiration field across both Stalker/Ministra account endpoints.
+    if let Ok(main_js) = stalker_get(
+        client,
+        &session,
+        &[("type", "account_info"), ("action", "get_main_info")],
+    )
+    .await
+    {
+        expires_at = extract_stalker_expiry_from_both(js_opt, Some(&main_js));
+        if tariff_plan.is_none() {
+            tariff_plan = extract_tariff_plan(&main_js);
+        }
+    }
+
     let account_status = AccountStatus {
         valid: true,
         status_label: "Active".into(),
@@ -586,6 +611,143 @@ pub async fn authenticate_portal(
     };
 
     Ok((session, account_status))
+}
+
+fn extract_tariff_plan(js: &Value) -> Option<String> {
+    val_as_opt_string(js, "tariff_plan")
+        .or_else(|| val_as_opt_string(js, "tariff_plan_name"))
+        .or_else(|| val_as_opt_string(js, "tariff"))
+        .or_else(|| val_as_opt_string(js, "tariff_id"))
+}
+
+fn parse_expiry_candidate(raw: &str, allow_small_unix: bool) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty()
+        || s.eq_ignore_ascii_case("null")
+        || s.eq_ignore_ascii_case("none")
+        || s.eq_ignore_ascii_case("false")
+        || s.eq_ignore_ascii_case("n/a")
+        || s.eq_ignore_ascii_case("unlimited")
+        || s == "-"
+        || s == "0"
+        || s == "-1"
+        || s.starts_with("0000-00-00")
+        || s.starts_with("1970-01-01")
+    {
+        return None;
+    }
+
+    // Numeric Unix timestamp (seconds or milliseconds)
+    if s.chars().all(|c| c.is_ascii_digit()) {
+        if let Ok(mut ts) = s.parse::<i64>() {
+            if ts <= 0 {
+                return None;
+            }
+            if ts >= 10_000_000_000 {
+                ts /= 1000;
+            }
+            if !allow_small_unix && ts < 1_000_000_000 {
+                return None;
+            }
+            if let Some(dt) = DateTime::from_timestamp(ts, 0) {
+                return Some(dt.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+            }
+        }
+        return None;
+    }
+
+    if let Ok(dt) = DateTime::parse_from_rfc3339(s) {
+        return Some(dt.with_timezone(&Utc).format("%Y-%m-%d %H:%M:%S UTC").to_string());
+    }
+
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S",
+        "%Y-%m-%d %H:%M",
+        "%d.%m.%Y %H:%M:%S",
+        "%d.%m.%Y %H:%M",
+        "%Y/%m/%d %H:%M:%S",
+        "%d/%m/%Y %H:%M:%S",
+        "%B %d, %Y %H:%M:%S",
+        "%b %d, %Y %H:%M:%S",
+    ] {
+        if let Ok(ndt) = NaiveDateTime::parse_from_str(s, fmt) {
+            return Some(ndt.format("%Y-%m-%d %H:%M:%S UTC").to_string());
+        }
+    }
+
+    for fmt in [
+        "%Y-%m-%d",
+        "%d.%m.%Y",
+        "%Y/%m/%d",
+        "%d/%m/%Y",
+        "%B %d, %Y",
+        "%b %d, %Y",
+        "%d %B %Y",
+        "%d %b %Y",
+    ] {
+        if let Ok(nd) = NaiveDate::parse_from_str(s, fmt) {
+            return Some(nd.format("%Y-%m-%d").to_string());
+        }
+    }
+
+    None
+}
+
+const EXPIRY_DATE_KEYS: [&str; 5] = [
+    "expire_billing_date",
+    "end_date",
+    "expirydate",
+    "tariff_expired_date",
+    "expire_date",
+];
+
+pub fn extract_stalker_expiry(js: &Value) -> Option<String> {
+    for key in EXPIRY_DATE_KEYS {
+        if let Some(raw) = val_as_opt_string(js, key) {
+            if let Some(formatted) = parse_expiry_candidate(&raw, true) {
+                return Some(formatted);
+            }
+        }
+    }
+    if let Some(raw) = val_as_opt_string(js, "phone") {
+        if let Some(formatted) = parse_expiry_candidate(&raw, false) {
+            return Some(formatted);
+        }
+    }
+    None
+}
+
+pub fn extract_stalker_expiry_from_both(
+    profile_js: Option<&Value>,
+    main_info_js: Option<&Value>,
+) -> Option<String> {
+    for key in EXPIRY_DATE_KEYS {
+        if let Some(js) = profile_js {
+            if let Some(raw) = val_as_opt_string(js, key) {
+                if let Some(formatted) = parse_expiry_candidate(&raw, true) {
+                    return Some(formatted);
+                }
+            }
+        }
+        if let Some(js) = main_info_js {
+            if let Some(raw) = val_as_opt_string(js, key) {
+                if let Some(formatted) = parse_expiry_candidate(&raw, true) {
+                    return Some(formatted);
+                }
+            }
+        }
+    }
+
+    for js in [main_info_js, profile_js].into_iter().flatten() {
+        if let Some(raw) = val_as_opt_string(js, "phone") {
+            if let Some(formatted) = parse_expiry_candidate(&raw, false) {
+                return Some(formatted);
+            }
+        }
+    }
+
+    None
 }
 
 async fn stalker_get(
@@ -2199,11 +2361,16 @@ pub async fn resolve_episode_stream_link(
         ));
     }
 
-    let series_param = if episode.uses_inline_series {
+    let mut series_param = if episode.uses_inline_series {
         Some(episode.episode_number)
     } else {
         None
     };
+
+    // Legacy Continue Watching entries may lack `uses_inline_series`; if the stored cmd is a
+    // relative Stalker path (e.g. `/media/file_123.mpg`) with an episode number, try inline series if needed.
+    let try_inline_fallback =
+        series_param.is_none() && episode.episode_number > 0 && !effective_cmd.starts_with("http");
 
     // Try type=vod first, then retry once with type=series if empty/false/error
     match resolve_stream_link_attempt(
@@ -2231,45 +2398,60 @@ pub async fn resolve_episode_stream_link(
     .await
     {
         CreateLinkOutcome::Resolved(url) => return Ok((url, None)),
-        CreateLinkOutcome::NeedsRefresh(reason) => {
-            eprintln!(
-                "[series create_link refresh] episode_id={} reason={reason}; refreshing session",
-                episode.id
-            );
-            let refreshed = refresh_portal_session(client, session).await?;
-            match resolve_stream_link_attempt(
+        CreateLinkOutcome::NeedsRefresh(_) | CreateLinkOutcome::Failed(_) => {}
+    }
+
+    if try_inline_fallback {
+        series_param = Some(episode.episode_number);
+        if let CreateLinkOutcome::Resolved(url) = resolve_stream_link_attempt(
+            client,
+            session,
+            "vod",
+            &effective_cmd,
+            Some(&episode.id),
+            series_param,
+        )
+        .await
+        {
+            return Ok((url, None));
+        }
+    }
+
+    let direct_fallback = strip_ffmpeg_prefix(&effective_cmd);
+    if is_playable_url(&direct_fallback) && !is_localhost_url(&direct_fallback) {
+        return Ok((direct_fallback, None));
+    }
+
+    eprintln!(
+        "[series create_link refresh] episode_id={}; refreshing session",
+        episode.id
+    );
+    let refreshed = refresh_portal_session(client, session).await?;
+    match resolve_stream_link_attempt(
+        client,
+        &refreshed,
+        "vod",
+        &effective_cmd,
+        Some(&episode.id),
+        series_param,
+    )
+    .await
+    {
+        CreateLinkOutcome::Resolved(url) => return Ok((url, Some(refreshed))),
+        _ => {
+            if let CreateLinkOutcome::Resolved(url) = resolve_stream_link_attempt(
                 client,
                 &refreshed,
-                "vod",
+                "series",
                 &effective_cmd,
                 Some(&episode.id),
                 series_param,
             )
             .await
             {
-                CreateLinkOutcome::Resolved(url) => return Ok((url, Some(refreshed))),
-                _ => {
-                    if let CreateLinkOutcome::Resolved(url) = resolve_stream_link_attempt(
-                        client,
-                        &refreshed,
-                        "series",
-                        &effective_cmd,
-                        Some(&episode.id),
-                        series_param,
-                    )
-                    .await
-                    {
-                        return Ok((url, Some(refreshed)));
-                    }
-                }
+                return Ok((url, Some(refreshed)));
             }
         }
-        CreateLinkOutcome::Failed(_) => {}
-    }
-
-    let direct_fallback = strip_ffmpeg_prefix(&effective_cmd);
-    if is_playable_url(&direct_fallback) && !is_localhost_url(&direct_fallback) {
-        return Ok((direct_fallback, None));
     }
 
     Err(StalkerError::ParseError(
@@ -2506,5 +2688,58 @@ mod tests {
         assert!(eps_c[0].cmd.is_empty());
         assert_eq!(eps_c[0].series_id, "77");
         assert_eq!(eps_c[0].season_id, "201");
+    }
+
+    #[test]
+    fn test_stalker_expiry_normalization() {
+        assert_eq!(
+            extract_stalker_expiry(&json!({
+                "expire_billing_date": "0000-00-00 00:00:00",
+                "tariff_expired_date": "2027-06-15 12:30:00"
+            })),
+            Some("2027-06-15 12:30:00 UTC".to_string())
+        );
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "end_date": "2027-08-01" })),
+            Some("2027-08-01".to_string())
+        );
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "expirydate": "2027-09-10" })),
+            Some("2027-09-10".to_string())
+        );
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "expire_date": "15 October 2027" })),
+            Some("2027-10-15".to_string())
+        );
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "phone": "2027-12-31 00:00:00" })),
+            Some("2027-12-31 00:00:00 UTC".to_string())
+        );
+        // Numeric phone numbers should not be misinterpreted as 1970 timestamps
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "phone": "555123456" })),
+            None
+        );
+        // Zero / null / 0000-00-00 -> None (N/A on UI, never "Unlimited")
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "expire_billing_date": "0000-00-00 00:00:00" })),
+            None
+        );
+        assert_eq!(
+            extract_stalker_expiry_from_both(
+                Some(&json!({ "expire_billing_date": "0000-00-00 00:00:00", "phone": "" })),
+                Some(&json!({ "end_date": "2027-11-20", "phone": "November 20, 2027" }))
+            ),
+            Some("2027-11-20".to_string())
+        );
+        // Unix seconds & milliseconds
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "expire_billing_date": 1767225600 })),
+            Some("2026-01-01 00:00:00 UTC".to_string())
+        );
+        assert_eq!(
+            extract_stalker_expiry(&json!({ "expire_billing_date": "1767225600000" })),
+            Some("2026-01-01 00:00:00 UTC".to_string())
+        );
     }
 }

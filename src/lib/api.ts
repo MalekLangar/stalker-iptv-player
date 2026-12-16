@@ -7,6 +7,8 @@ import type {
   ConnectionDiagnostic,
   EpisodeItem,
   FavoriteItem,
+  MpvBounds,
+  MpvPlaybackState,
   PagedChannelResponse,
   PagedMediaResponse,
   PersistedStore,
@@ -341,7 +343,99 @@ export const api = {
       cmd: params.cmd,
       completed: params.completed,
     }),
+
+  mpvPlay: (url: string, startSecs?: number, bounds?: MpvBounds) =>
+    invoke<MpvPlaybackState>('mpv_play', {
+      url,
+      startSecs: startSecs ?? null,
+      bounds: bounds ?? null,
+    }),
+
+  mpvPauseToggle: () => invoke<boolean>('mpv_pause_toggle'),
+
+  mpvSeek: (seconds: number, relative = false) =>
+    invoke<void>('mpv_seek', { seconds, relative }),
+
+  mpvSetVolume: (level: number) => invoke<number>('mpv_set_volume', { level }),
+
+  mpvSetAudioTrack: (id: number) => invoke<void>('mpv_set_audio_track', { id }),
+
+  mpvSetSubtitleTrack: (id: number) => invoke<void>('mpv_set_subtitle_track', { id }),
+
+  mpvLoadSubtitle: (path: string) =>
+    invoke<MpvPlaybackState>('mpv_load_subtitle', { path }),
+
+  mpvStop: () => invoke<void>('mpv_stop'),
+
+  mpvGetState: () => invoke<MpvPlaybackState>('mpv_get_state'),
+
+  mpvSetBounds: (bounds: MpvBounds) =>
+    invoke<void>('mpv_set_bounds', {
+      x: bounds.x,
+      y: bounds.y,
+      width: bounds.width,
+      height: bounds.height,
+    }),
+
+  mpvSetVisible: (visible: boolean) => invoke<void>('mpv_set_visible', { visible }),
 };
+
+export function parseExpiryTimestampMs(expiresAt: string | null | undefined): number | null {
+  if (!expiresAt) return null;
+  const trimmed = expiresAt.trim();
+  if (
+    !trimmed ||
+    trimmed.toLowerCase() === 'null' ||
+    trimmed.toLowerCase() === 'none' ||
+    trimmed.toLowerCase() === 'n/a' ||
+    trimmed.toLowerCase() === 'unlimited' ||
+    trimmed === '0' ||
+    trimmed === '-1' ||
+    trimmed.startsWith('0000-00-00') ||
+    trimmed.startsWith('1970-01-01')
+  ) {
+    return null;
+  }
+
+  if (/^\d+$/.test(trimmed)) {
+    let ts = Number(trimmed);
+    if (!Number.isFinite(ts) || ts <= 0) return null;
+    if (ts < 10_000_000_000) ts *= 1000;
+    return ts;
+  }
+
+  const normalized = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(trimmed)
+    ? `${trimmed.replace(' ', 'T')}Z`
+    : trimmed.replace(' UTC', 'Z').replace(' ', 'T');
+  const parsed = Date.parse(normalized);
+  if (!Number.isNaN(parsed) && parsed > 0) return parsed;
+
+  const fallback = Date.parse(trimmed);
+  return !Number.isNaN(fallback) && fallback > 0 ? fallback : null;
+}
+
+export function formatExpiryDisplay(expiresAt: string | null | undefined): string {
+  const ts = parseExpiryTimestampMs(expiresAt);
+  if (ts === null) return 'N/A';
+  try {
+    return new Date(ts).toLocaleDateString(undefined, {
+      year: 'numeric',
+      month: 'short',
+      day: 'numeric',
+    });
+  } catch {
+    return expiresAt?.trim() || 'N/A';
+  }
+}
+
+export function formatDaysRemaining(expiresAt: string | null | undefined): string | null {
+  const ts = parseExpiryTimestampMs(expiresAt);
+  if (ts === null) return null;
+  const diffDays = Math.ceil((ts - Date.now()) / (1000 * 60 * 60 * 24));
+  if (diffDays < 0) return 'Expired';
+  if (diffDays === 0) return 'Expires today';
+  return `${diffDays}d left`;
+}
 
 export function formatOffsetLabel(minutes: number): string {
   if (minutes === 0) return '0h';

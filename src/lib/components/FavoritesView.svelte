@@ -1,7 +1,9 @@
 <script lang="ts">
-  import { Star, Trash2, ExternalLink, Clock } from 'lucide-svelte';
+  import { onDestroy } from 'svelte';
+  import { Star, Trash2, Play, Clock } from 'lucide-svelte';
   import { api } from '../api';
   import type { FavoriteItem, PortalProfile, WatchHistoryItem } from '../types';
+  import MiniPlayer from './MiniPlayer.svelte';
 
   interface Props {
     portal: PortalProfile;
@@ -16,11 +18,25 @@
   let portalFavorites = $derived(favorites.filter((f) => f.portal_id === portal.id));
   let portalHistory = $derived(history.filter((h) => h.portal_id === portal.id));
 
-  async function playFav(fav: FavoriteItem) {
+  let miniPlayerUrl: string | null = $state(null);
+  let miniPlayerTitle = $state('');
+  let miniPlayerIsLive = $state(false);
+  let miniPlayerStartSecs = $state(0);
+  let activeFav: FavoriteItem | null = $state(null);
+  let miniPlayerRef: ReturnType<typeof MiniPlayer> | undefined = $state();
+
+  onDestroy(() => {
+    miniPlayerRef?.destroyPlayer();
+    miniPlayerUrl = null;
+  });
+
+  async function playFav(fav: FavoriteItem, forceVlc?: boolean) {
     if (!fav.cmd) {
       onNotify('Open this series in the Series tab to pick an episode.', false);
       return;
     }
+    miniPlayerRef?.destroyPlayer();
+    miniPlayerUrl = null;
     try {
       const res = await api.playMedia({
         mediaType: fav.kind === 'live' ? 'itv' : 'vod',
@@ -28,12 +44,17 @@
         title: fav.title,
         poster: fav.poster,
         cmd: fav.cmd,
-        forceVlc: true,
+        forceVlc,
       });
       if (res.launched_vlc) {
-        onNotify(`Launched "${fav.title}" in VLC`);
-      } else if (res.vlc_error) {
-        onNotify(res.vlc_error, true);
+        onNotify(`Launched "${fav.title}" in external player`);
+      } else {
+        if (res.vlc_error) onNotify(res.vlc_error, true);
+        activeFav = fav;
+        miniPlayerIsLive = fav.kind === 'live';
+        miniPlayerStartSecs = res.resume_position_secs ?? 0;
+        miniPlayerTitle = res.title;
+        miniPlayerUrl = res.proxy_url;
       }
     } catch (err) {
       onNotify(String(err), true);
@@ -42,6 +63,23 @@
 </script>
 
 <div class="h-full overflow-y-auto p-6 space-y-8">
+  {#if miniPlayerUrl}
+    <div class="mx-auto max-w-3xl bg-transparent">
+      <MiniPlayer
+        bind:this={miniPlayerRef}
+        streamUrl={miniPlayerUrl}
+        title={miniPlayerTitle}
+        isLive={miniPlayerIsLive}
+        startSecs={miniPlayerStartSecs}
+        onOpenInVlc={() => activeFav && playFav(activeFav, true)}
+        onClose={() => {
+          miniPlayerUrl = null;
+          activeFav = null;
+        }}
+      />
+    </div>
+  {/if}
+
   <section>
     <div class="mb-4 flex items-center gap-2">
       <Star class="h-4 w-4 text-amber-400" />
@@ -73,10 +111,10 @@
               {#if fav.cmd}
                 <button
                   onclick={() => playFav(fav)}
-                  title="Play in VLC"
+                  title="Play"
                   class="rounded-lg bg-accent-500/20 p-2 text-accent-300 hover:bg-accent-500 hover:text-white"
                 >
-                  <ExternalLink class="h-3.5 w-3.5" />
+                  <Play class="h-3.5 w-3.5" />
                 </button>
               {/if}
               <button

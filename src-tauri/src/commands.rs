@@ -19,7 +19,7 @@ use crate::state::{
 use crate::storage::save_store;
 use crate::vlc::{
     detect_mpv_executable, detect_vlc_executable, normalize_portal_referer, resolve_vlc_path,
-    spawn_vlc_detached,
+    spawn_mpv_detached, spawn_vlc_detached,
 };
 use crate::xtream::{
     authenticate_xtream, build_xtream_timeshift_url, fetch_xtream_categories,
@@ -1174,7 +1174,7 @@ async fn finalize_playback(
         percent_encode_component(&stream_id)
     );
 
-    let (should_launch_vlc, proxy_vlc_streams, custom_vlc_path) = {
+    let (target_player, proxy_vlc_streams, custom_vlc_path, saved_resume_secs) = {
         let mut store = state.store.write().await;
         store
             .history
@@ -1183,8 +1183,8 @@ async fn finalize_playback(
             0,
             WatchHistoryItem {
                 portal_id: session.portal_id.clone(),
-                kind,
-                item_id,
+                kind: kind.clone(),
+                item_id: item_id.clone(),
                 title: title.clone(),
                 poster,
                 watched_at: Utc::now().timestamp(),
@@ -1193,26 +1193,54 @@ async fn finalize_playback(
         store.history.truncate(50);
         let _ = save_store(&state.store_path, &store);
 
-        let use_vlc = force_vlc.unwrap_or(store.settings.default_to_vlc);
+        let progress_media_type = match kind.as_str() {
+            "vod" => Some("vod"),
+            "series" => Some("episode"),
+            _ => None,
+        };
+        let saved_resume_secs = progress_media_type.and_then(|mt| {
+            store
+                .watch_progress
+                .iter()
+                .find(|w| {
+                    w.portal_id == session.portal_id && w.item_id == item_id && w.media_type == mt
+                })
+                .filter(|w| !w.completed && w.position_secs > 5)
+                .map(|w| w.position_secs)
+        });
+
+        let target_player = match force_vlc {
+            Some(true) => "vlc",
+            Some(false) => "built-in",
+            None => store.settings.resolved_default_player(),
+        };
+
         (
-            use_vlc,
+            target_player,
             store.settings.proxy_vlc_streams,
             store.settings.vlc_custom_path.clone(),
+            saved_resume_secs,
         )
     };
 
     let mut launched_vlc = false;
     let mut vlc_error = None;
+    let external_target_url = if proxy_vlc_streams {
+        &proxy_url
+    } else {
+        &direct_url
+    };
 
-    if should_launch_vlc {
-        let vlc_target_url = if proxy_vlc_streams {
-            &proxy_url
-        } else {
-            &direct_url
-        };
+    if target_player == "vlc" {
         match resolve_vlc_path(custom_vlc_path.as_deref()) {
             Some(bin) => {
-                match spawn_vlc_detached(&bin, vlc_target_url, &session.referer_url, &title) {
+                match spawn_vlc_detached(
+                    &bin,
+                    external_target_url,
+                    &session.referer_url,
+                    &title,
+                    saved_resume_secs,
+                ) {
                     Ok(()) => launched_vlc = true,
                     Err(e) => vlc_error = Some(e),
                 }
@@ -1220,6 +1248,26 @@ async fn finalize_playback(
             None => {
                 vlc_error = Some(
                     "VLC executable not found. Configure a custom VLC path in Settings.".into(),
+                );
+            }
+        }
+    } else if target_player == "mpv" {
+        match detect_mpv_executable() {
+            Some(bin) => {
+                match spawn_mpv_detached(
+                    &bin,
+                    external_target_url,
+                    &session.referer_url,
+                    &title,
+                    saved_resume_secs,
+                ) {
+                    Ok(()) => launched_vlc = true,
+                    Err(e) => vlc_error = Some(e),
+                }
+            }
+            None => {
+                vlc_error = Some(
+                    "External mpv executable not found in PATH. Falling back or select Built-in / VLC in Settings.".into(),
                 );
             }
         }
@@ -1231,6 +1279,7 @@ async fn finalize_playback(
         title,
         launched_vlc,
         vlc_error,
+        resume_position_secs: saved_resume_secs,
     })
 }
 
@@ -1254,8 +1303,12 @@ pub async fn toggle_favorite(
 #[tauri::command]
 pub async fn update_app_settings(
     state: State<'_, Arc<AppState>>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    let resolved = settings.resolved_default_player().to_string();
+    settings.default_player = Some(resolved.clone());
+    settings.default_to_vlc = resolved == "vlc";
+
     let mut store = state.store.write().await;
     store.settings = settings.clone();
     save_store(&state.store_path, &store)?;
@@ -1725,7 +1778,7 @@ pub async fn play_recording(
     let custom = state.store.read().await.settings.vlc_custom_path.clone();
     let vlc_bin = resolve_vlc_path(custom.as_deref())
         .ok_or_else(|| "VLC executable not found. Configure a custom VLC path in Settings.".to_string())?;
-    spawn_vlc_detached(&vlc_bin, &file_path, "", &title)
+    spawn_vlc_detached(&vlc_bin, &file_path, "", &title, None)
 }
 
 #[tauri::command]
@@ -2037,8 +2090,12 @@ pub async fn toggle_watched_status(
                 item_id,
                 media_type,
                 series_id,
+                season_id: None,
                 season_num,
                 episode_num,
+                is_episode: None,
+                uses_inline_series: None,
+                episode_media_type: None,
                 title,
                 poster,
                 cmd,
@@ -2123,8 +2180,12 @@ mod tests {
             item_id: "ep1".into(),
             media_type: "episode".into(),
             series_id: Some("s1".into()),
+            season_id: None,
             season_num: Some(1),
             episode_num: Some(3),
+            is_episode: None,
+            uses_inline_series: None,
+            episode_media_type: None,
             title: "Show S01E03".into(),
             poster: None,
             cmd: "http://example.com/1.mp4".into(),

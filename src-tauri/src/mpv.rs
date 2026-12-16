@@ -1,0 +1,1207 @@
+use crate::stalker::MAG_USER_AGENT;
+use libloading::Library;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use serde::{Deserialize, Serialize};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::path::PathBuf;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, Once};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::RwLock;
+
+const MPV_FORMAT_FLAG: c_int = 3;
+const MPV_FORMAT_INT64: c_int = 4;
+const MPV_FORMAT_DOUBLE: c_int = 5;
+
+const MPV_EVENT_SHUTDOWN: c_int = 1;
+const MPV_EVENT_FILE_LOADED: c_int = 8;
+const MPV_EVENT_PLAYBACK_RESTART: c_int = 21;
+
+#[repr(C)]
+struct MpvHandle {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct MpvEvent {
+    event_id: c_int,
+    error: c_int,
+    reply_userdata: u64,
+    data: *mut c_void,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MpvBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MpvTrack {
+    pub id: i64,
+    pub track_type: String,
+    pub title: Option<String>,
+    pub lang: Option<String>,
+    pub codec: Option<String>,
+    pub selected: bool,
+    pub is_default: bool,
+    pub external: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MpvPlaybackState {
+    pub available: bool,
+    pub active: bool,
+    pub paused: bool,
+    pub buffering: bool,
+    pub eof_reached: bool,
+    pub position_secs: f64,
+    pub duration_secs: f64,
+    pub volume: f64,
+    pub audio_track_id: Option<i64>,
+    pub subtitle_track_id: Option<i64>,
+    pub audio_tracks: Vec<MpvTrack>,
+    pub subtitle_tracks: Vec<MpvTrack>,
+    pub video_width: Option<i64>,
+    pub video_height: Option<i64>,
+    pub hwdec_current: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for MpvPlaybackState {
+    fn default() -> Self {
+        Self {
+            available: false,
+            active: false,
+            paused: false,
+            buffering: false,
+            eof_reached: false,
+            position_secs: 0.0,
+            duration_secs: 0.0,
+            volume: 100.0,
+            audio_track_id: None,
+            subtitle_track_id: None,
+            audio_tracks: Vec::new(),
+            subtitle_tracks: Vec::new(),
+            video_width: None,
+            video_height: None,
+            hwdec_current: None,
+            error: None,
+        }
+    }
+}
+
+type FnMpvCreate = unsafe extern "C" fn() -> *mut MpvHandle;
+type FnMpvInitialize = unsafe extern "C" fn(*mut MpvHandle) -> c_int;
+type FnMpvTerminateDestroy = unsafe extern "C" fn(*mut MpvHandle);
+type FnMpvSetOptionString = unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
+type FnMpvSetOption = unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvSetPropertyString =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, *const c_char) -> c_int;
+type FnMpvSetProperty =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetProperty =
+    unsafe extern "C" fn(*mut MpvHandle, *const c_char, c_int, *mut c_void) -> c_int;
+type FnMpvGetPropertyString = unsafe extern "C" fn(*mut MpvHandle, *const c_char) -> *mut c_char;
+type FnMpvCommand = unsafe extern "C" fn(*mut MpvHandle, *const *const c_char) -> c_int;
+type FnMpvWaitEvent = unsafe extern "C" fn(*mut MpvHandle, f64) -> *mut MpvEvent;
+type FnMpvFree = unsafe extern "C" fn(*mut c_void);
+type FnMpvErrorString = unsafe extern "C" fn(c_int) -> *const c_char;
+
+struct LibMpvApi {
+    _library: Library,
+    mpv_create: FnMpvCreate,
+    mpv_initialize: FnMpvInitialize,
+    mpv_terminate_destroy: FnMpvTerminateDestroy,
+    mpv_set_option_string: FnMpvSetOptionString,
+    mpv_set_option: FnMpvSetOption,
+    mpv_set_property_string: FnMpvSetPropertyString,
+    mpv_set_property: FnMpvSetProperty,
+    mpv_get_property: FnMpvGetProperty,
+    mpv_get_property_string: FnMpvGetPropertyString,
+    mpv_command: FnMpvCommand,
+    mpv_wait_event: FnMpvWaitEvent,
+    mpv_free: FnMpvFree,
+    mpv_error_string: FnMpvErrorString,
+}
+
+// Function pointers come from the loaded `Library` kept alive inside `LibMpvApi`.
+unsafe impl Send for LibMpvApi {}
+unsafe impl Sync for LibMpvApi {}
+
+impl LibMpvApi {
+    fn candidate_library_paths() -> Vec<PathBuf> {
+        let mut candidates = Vec::new();
+
+        #[cfg(target_os = "windows")]
+        {
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(dir) = exe_path.parent() {
+                    candidates.push(dir.join("libmpv-2.dll"));
+                    candidates.push(dir.join("mpv-2.dll"));
+                    candidates.push(dir.join("resources").join("libmpv-2.dll"));
+                }
+            }
+            candidates.push(PathBuf::from("libmpv-2.dll"));
+            candidates.push(PathBuf::from("mpv-2.dll"));
+            candidates.push(PathBuf::from(r"C:\Program Files\mpv\libmpv-2.dll"));
+            candidates.push(PathBuf::from(r"C:\Program Files (x86)\mpv\libmpv-2.dll"));
+            candidates.push(PathBuf::from(r"C:\mpv\libmpv-2.dll"));
+        }
+
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(dir) = exe_path.parent() {
+                    candidates.push(dir.join("libmpv.2.dylib"));
+                    candidates.push(dir.join("libmpv.dylib"));
+                    candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
+                }
+            }
+            candidates.push(PathBuf::from("libmpv.2.dylib"));
+            candidates.push(PathBuf::from("libmpv.dylib"));
+            candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib"));
+            candidates.push(PathBuf::from("/usr/local/lib/libmpv.2.dylib"));
+        }
+
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(exe_path) = std::env::current_exe() {
+                if let Some(dir) = exe_path.parent() {
+                    candidates.push(dir.join("libmpv.so.2"));
+                    candidates.push(dir.join("libmpv.so"));
+                }
+            }
+            candidates.push(PathBuf::from("libmpv.so.2"));
+            candidates.push(PathBuf::from("libmpv.so"));
+        }
+
+        candidates
+    }
+
+    fn load() -> Result<Arc<Self>, String> {
+        let mut last_err = String::new();
+        let mut loaded_lib: Option<Library> = None;
+
+        for path in Self::candidate_library_paths() {
+            match unsafe { Library::new(&path) } {
+                Ok(lib) => {
+                    loaded_lib = Some(lib);
+                    break;
+                }
+                Err(err) => {
+                    last_err = err.to_string();
+                }
+            }
+        }
+
+        let lib = loaded_lib.ok_or_else(|| {
+            #[cfg(target_os = "windows")]
+            {
+                format!(
+                    "libmpv-2.dll not found ({last_err}). Place libmpv-2.dll alongside stalker-pulse.exe or add it to PATH to enable embedded MPV playback."
+                )
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                format!(
+                    "libmpv shared library not found ({last_err}). Install libmpv to enable embedded MPV playback."
+                )
+            }
+        })?;
+
+        unsafe {
+            let mpv_create = *lib
+                .get::<FnMpvCreate>(b"mpv_create\0")
+                .map_err(|e| format!("Failed to resolve mpv_create: {e}"))?;
+            let mpv_initialize = *lib
+                .get::<FnMpvInitialize>(b"mpv_initialize\0")
+                .map_err(|e| format!("Failed to resolve mpv_initialize: {e}"))?;
+            let mpv_terminate_destroy = *lib
+                .get::<FnMpvTerminateDestroy>(b"mpv_terminate_destroy\0")
+                .map_err(|e| format!("Failed to resolve mpv_terminate_destroy: {e}"))?;
+            let mpv_set_option_string = *lib
+                .get::<FnMpvSetOptionString>(b"mpv_set_option_string\0")
+                .map_err(|e| format!("Failed to resolve mpv_set_option_string: {e}"))?;
+            let mpv_set_option = *lib
+                .get::<FnMpvSetOption>(b"mpv_set_option\0")
+                .map_err(|e| format!("Failed to resolve mpv_set_option: {e}"))?;
+            let mpv_set_property_string = *lib
+                .get::<FnMpvSetPropertyString>(b"mpv_set_property_string\0")
+                .map_err(|e| format!("Failed to resolve mpv_set_property_string: {e}"))?;
+            let mpv_set_property = *lib
+                .get::<FnMpvSetProperty>(b"mpv_set_property\0")
+                .map_err(|e| format!("Failed to resolve mpv_set_property: {e}"))?;
+            let mpv_get_property = *lib
+                .get::<FnMpvGetProperty>(b"mpv_get_property\0")
+                .map_err(|e| format!("Failed to resolve mpv_get_property: {e}"))?;
+            let mpv_get_property_string = *lib
+                .get::<FnMpvGetPropertyString>(b"mpv_get_property_string\0")
+                .map_err(|e| format!("Failed to resolve mpv_get_property_string: {e}"))?;
+            let mpv_command = *lib
+                .get::<FnMpvCommand>(b"mpv_command\0")
+                .map_err(|e| format!("Failed to resolve mpv_command: {e}"))?;
+            let mpv_wait_event = *lib
+                .get::<FnMpvWaitEvent>(b"mpv_wait_event\0")
+                .map_err(|e| format!("Failed to resolve mpv_wait_event: {e}"))?;
+            let mpv_free = *lib
+                .get::<FnMpvFree>(b"mpv_free\0")
+                .map_err(|e| format!("Failed to resolve mpv_free: {e}"))?;
+            let mpv_error_string = *lib
+                .get::<FnMpvErrorString>(b"mpv_error_string\0")
+                .map_err(|e| format!("Failed to resolve mpv_error_string: {e}"))?;
+
+            Ok(Arc::new(Self {
+                _library: lib,
+                mpv_create,
+                mpv_initialize,
+                mpv_terminate_destroy,
+                mpv_set_option_string,
+                mpv_set_option,
+                mpv_set_property_string,
+                mpv_set_property,
+                mpv_get_property,
+                mpv_get_property_string,
+                mpv_command,
+                mpv_wait_event,
+                mpv_free,
+                mpv_error_string,
+            }))
+        }
+    }
+
+    fn error_message(&self, code: c_int) -> String {
+        unsafe {
+            let ptr = (self.mpv_error_string)(code);
+            if ptr.is_null() {
+                format!("mpv error {code}")
+            } else {
+                CStr::from_ptr(ptr).to_string_lossy().into_owned()
+            }
+        }
+    }
+}
+
+struct MpvInstance {
+    api: Arc<LibMpvApi>,
+    handle: *mut MpvHandle,
+    alive: AtomicBool,
+}
+
+// `mpv_handle` is explicitly thread-safe in libmpv for concurrent API calls.
+unsafe impl Send for MpvInstance {}
+unsafe impl Sync for MpvInstance {}
+
+impl Drop for MpvInstance {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::SeqCst);
+        if !self.handle.is_null() {
+            unsafe {
+                (self.api.mpv_terminate_destroy)(self.handle);
+            }
+            self.handle = ptr::null_mut();
+        }
+    }
+}
+
+impl MpvInstance {
+    fn check_rc(&self, rc: c_int, context: &str) -> Result<(), String> {
+        if rc < 0 {
+            Err(format!("{context}: {}", self.api.error_message(rc)))
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_option_string(&self, name: &str, value: &str) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| format!("Invalid option name {name}: {e}"))?;
+        let c_val = CString::new(value).map_err(|e| format!("Invalid option value {name}: {e}"))?;
+        let rc = unsafe { (self.api.mpv_set_option_string)(self.handle, c_name.as_ptr(), c_val.as_ptr()) };
+        self.check_rc(rc, &format!("mpv_set_option_string({name})"))
+    }
+
+    fn set_option_i64(&self, name: &str, mut value: i64) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| format!("Invalid option name {name}: {e}"))?;
+        let rc = unsafe {
+            (self.api.mpv_set_option)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut value as *mut i64).cast::<c_void>(),
+            )
+        };
+        self.check_rc(rc, &format!("mpv_set_option({name})"))
+    }
+
+    fn set_property_string(&self, name: &str, value: &str) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| format!("Invalid property {name}: {e}"))?;
+        let c_val = CString::new(value).map_err(|e| format!("Invalid value for {name}: {e}"))?;
+        let rc =
+            unsafe { (self.api.mpv_set_property_string)(self.handle, c_name.as_ptr(), c_val.as_ptr()) };
+        self.check_rc(rc, &format!("mpv_set_property_string({name})"))
+    }
+
+    fn set_property_i64(&self, name: &str, mut value: i64) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| format!("Invalid property {name}: {e}"))?;
+        let rc = unsafe {
+            (self.api.mpv_set_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut value as *mut i64).cast::<c_void>(),
+            )
+        };
+        self.check_rc(rc, &format!("mpv_set_property({name})"))
+    }
+
+    fn set_property_f64(&self, name: &str, mut value: f64) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| format!("Invalid property {name}: {e}"))?;
+        let rc = unsafe {
+            (self.api.mpv_set_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&mut value as *mut f64).cast::<c_void>(),
+            )
+        };
+        self.check_rc(rc, &format!("mpv_set_property({name})"))
+    }
+
+    fn set_property_flag(&self, name: &str, flag: bool) -> Result<(), String> {
+        let c_name = CString::new(name).map_err(|e| format!("Invalid property {name}: {e}"))?;
+        let mut val: c_int = if flag { 1 } else { 0 };
+        let rc = unsafe {
+            (self.api.mpv_set_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_FLAG,
+                (&mut val as *mut c_int).cast::<c_void>(),
+            )
+        };
+        self.check_rc(rc, &format!("mpv_set_property({name})"))
+    }
+
+    fn get_property_f64(&self, name: &str) -> Option<f64> {
+        let c_name = CString::new(name).ok()?;
+        let mut out: f64 = 0.0;
+        let rc = unsafe {
+            (self.api.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_DOUBLE,
+                (&mut out as *mut f64).cast::<c_void>(),
+            )
+        };
+        if rc >= 0 && out.is_finite() {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn get_property_i64(&self, name: &str) -> Option<i64> {
+        let c_name = CString::new(name).ok()?;
+        let mut out: i64 = 0;
+        let rc = unsafe {
+            (self.api.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_INT64,
+                (&mut out as *mut i64).cast::<c_void>(),
+            )
+        };
+        if rc >= 0 {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    fn get_property_flag(&self, name: &str) -> Option<bool> {
+        let c_name = CString::new(name).ok()?;
+        let mut out: c_int = 0;
+        let rc = unsafe {
+            (self.api.mpv_get_property)(
+                self.handle,
+                c_name.as_ptr(),
+                MPV_FORMAT_FLAG,
+                (&mut out as *mut c_int).cast::<c_void>(),
+            )
+        };
+        if rc >= 0 {
+            Some(out != 0)
+        } else {
+            None
+        }
+    }
+
+    fn get_property_string(&self, name: &str) -> Option<String> {
+        let c_name = CString::new(name).ok()?;
+        let ptr = unsafe { (self.api.mpv_get_property_string)(self.handle, c_name.as_ptr()) };
+        if ptr.is_null() {
+            return None;
+        }
+        let val = unsafe { CStr::from_ptr(ptr).to_string_lossy().into_owned() };
+        unsafe {
+            (self.api.mpv_free)(ptr.cast::<c_void>());
+        }
+        Some(val)
+    }
+
+    fn command(&self, args: &[&str]) -> Result<(), String> {
+        let c_args: Vec<CString> = args
+            .iter()
+            .map(|a| CString::new(*a).map_err(|e| format!("Invalid mpv command arg: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut ptrs: Vec<*const c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
+        ptrs.push(ptr::null());
+        let rc = unsafe { (self.api.mpv_command)(self.handle, ptrs.as_ptr()) };
+        self.check_rc(rc, &format!("mpv_command({})", args.first().copied().unwrap_or("")))
+    }
+
+    fn read_tracks(&self) -> (Vec<MpvTrack>, Vec<MpvTrack>) {
+        let count = self.get_property_i64("track-list/count").unwrap_or(0).max(0);
+        let mut audio_tracks = Vec::new();
+        let mut subtitle_tracks = Vec::new();
+
+        for i in 0..count {
+            let Some(track_type) = self.get_property_string(&format!("track-list/{i}/type")) else {
+                continue;
+            };
+            if track_type != "audio" && track_type != "sub" {
+                continue;
+            }
+            let Some(id) = self.get_property_i64(&format!("track-list/{i}/id")) else {
+                continue;
+            };
+            let track = MpvTrack {
+                id,
+                track_type: track_type.clone(),
+                title: self
+                    .get_property_string(&format!("track-list/{i}/title"))
+                    .filter(|s| !s.is_empty()),
+                lang: self
+                    .get_property_string(&format!("track-list/{i}/lang"))
+                    .filter(|s| !s.is_empty()),
+                codec: self
+                    .get_property_string(&format!("track-list/{i}/codec"))
+                    .filter(|s| !s.is_empty()),
+                selected: self
+                    .get_property_flag(&format!("track-list/{i}/selected"))
+                    .unwrap_or(false),
+                is_default: self
+                    .get_property_flag(&format!("track-list/{i}/default"))
+                    .unwrap_or(false),
+                external: self
+                    .get_property_flag(&format!("track-list/{i}/external"))
+                    .unwrap_or(false),
+            };
+            if track_type == "audio" {
+                audio_tracks.push(track);
+            } else {
+                subtitle_tracks.push(track);
+            }
+        }
+
+        (audio_tracks, subtitle_tracks)
+    }
+
+    fn snapshot_state(&self) -> MpvPlaybackState {
+        let idle = self.get_property_flag("idle-active").unwrap_or(true);
+        let eof_reached = self.get_property_flag("eof-reached").unwrap_or(false);
+        let paused = self.get_property_flag("pause").unwrap_or(false);
+        let buffering = self.get_property_flag("paused-for-cache").unwrap_or(false);
+        let position_secs = self.get_property_f64("time-pos").unwrap_or(0.0).max(0.0);
+        let duration_secs = self.get_property_f64("duration").unwrap_or(0.0).max(0.0);
+        let volume = self.get_property_f64("volume").unwrap_or(100.0);
+        let audio_track_id = self.get_property_i64("aid");
+        let subtitle_track_id = self.get_property_i64("sid");
+        let video_width = self.get_property_i64("width");
+        let video_height = self.get_property_i64("height");
+        let hwdec_current = self
+            .get_property_string("hwdec-current")
+            .filter(|s| !s.is_empty() && s != "no");
+        let (audio_tracks, subtitle_tracks) = if !idle {
+            self.read_tracks()
+        } else {
+            (Vec::new(), Vec::new())
+        };
+
+        MpvPlaybackState {
+            available: true,
+            active: !idle,
+            paused,
+            buffering,
+            eof_reached,
+            position_secs,
+            duration_secs,
+            volume,
+            audio_track_id,
+            subtitle_track_id,
+            audio_tracks,
+            subtitle_tracks,
+            video_width,
+            video_height,
+            hwdec_current,
+            error: None,
+        }
+    }
+}
+
+pub struct MpvManager {
+    instance: Mutex<Option<Arc<MpvInstance>>>,
+    latest_state: Arc<RwLock<MpvPlaybackState>>,
+    pending_resume_secs: Arc<Mutex<Option<f64>>>,
+    child_hwnd: AtomicIsize,
+    bounds: Mutex<Option<MpvBounds>>,
+    visible: AtomicBool,
+}
+
+impl Default for MpvManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for MpvManager {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.instance.lock() {
+            if let Some(inst) = guard.take() {
+                inst.alive.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+impl MpvManager {
+    pub fn new() -> Self {
+        Self {
+            instance: Mutex::new(None),
+            latest_state: Arc::new(RwLock::new(MpvPlaybackState::default())),
+            pending_resume_secs: Arc::new(Mutex::new(None)),
+            child_hwnd: AtomicIsize::new(0),
+            bounds: Mutex::new(None),
+            visible: AtomicBool::new(false),
+        }
+    }
+
+    async fn ensure_initialized(&self, app: &AppHandle) -> Result<Arc<MpvInstance>, String> {
+        {
+            let guard = self.instance.lock().map_err(|_| "MPV mutex poisoned")?;
+            if let Some(existing) = guard.as_ref() {
+                if existing.alive.load(Ordering::Relaxed) {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+
+        let api = match LibMpvApi::load() {
+            Ok(api) => api,
+            Err(err) => {
+                let mut state = self.latest_state.write().await;
+                state.available = false;
+                state.active = false;
+                state.error = Some(err.clone());
+                return Err(err);
+            }
+        };
+
+        let wid = self.ensure_embed_window(app).await?;
+
+        let handle = unsafe { (api.mpv_create)() };
+        if handle.is_null() {
+            return Err("mpv_create returned null".to_string());
+        }
+
+        let instance = Arc::new(MpvInstance {
+            api,
+            handle,
+            alive: AtomicBool::new(true),
+        });
+
+        if let Some(wid_val) = wid {
+            instance.set_option_i64("wid", wid_val)?;
+        }
+
+        instance.set_option_string("hwdec", "auto-safe")?;
+        instance.set_option_string("vo", "gpu")?;
+        instance.set_option_string("keep-open", "yes")?;
+        instance.set_option_string("osc", "no")?;
+        instance.set_option_string("osd-level", "0")?;
+        instance.set_option_string("input-default-bindings", "no")?;
+        instance.set_option_string("input-vo-keyboard", "no")?;
+        instance.set_option_string("network-timeout", "10")?;
+        instance.set_option_string(
+            "demuxer-lavf-o",
+            "reconnect=1,reconnect_streamed=1,reconnect_delay_max=5,rw_timeout=10000000",
+        )?;
+        instance.set_option_string("cache", "yes")?;
+        instance.set_option_string("demuxer-max-bytes", "64MiB")?;
+        instance.set_option_string("demuxer-max-back-bytes", "16MiB")?;
+        instance.set_option_string("user-agent", MAG_USER_AGENT)?;
+
+        let init_rc = unsafe { (instance.api.mpv_initialize)(instance.handle) };
+        instance.check_rc(init_rc, "mpv_initialize")?;
+
+        {
+            let mut state = self.latest_state.write().await;
+            state.available = true;
+            state.error = None;
+        }
+
+        {
+            let mut guard = self.instance.lock().map_err(|_| "MPV mutex poisoned")?;
+            *guard = Some(Arc::clone(&instance));
+        }
+
+        self.spawn_event_loop(app.clone(), Arc::clone(&instance));
+
+        Ok(instance)
+    }
+
+    fn get_active_instance(&self) -> Result<Arc<MpvInstance>, String> {
+        let guard = self.instance.lock().map_err(|_| "MPV mutex poisoned")?;
+        guard
+            .as_ref()
+            .filter(|inst| inst.alive.load(Ordering::Relaxed))
+            .cloned()
+            .ok_or_else(|| "MPV player is not initialized".to_string())
+    }
+
+    fn spawn_event_loop(&self, app: AppHandle, instance: Arc<MpvInstance>) {
+        let state_store = Arc::clone(&self.latest_state);
+        let pending_resume = Arc::clone(&self.pending_resume_secs);
+        let _ = std::thread::Builder::new()
+            .name("mpv-event-loop".to_string())
+            .spawn(move || {
+                let mut was_active = false;
+                while instance.alive.load(Ordering::Relaxed) {
+                    let mut file_loaded_evt = false;
+                    let mut playback_restart_evt = false;
+                    let event_ptr = unsafe { (instance.api.mpv_wait_event)(instance.handle, 0.25) };
+                    if !event_ptr.is_null() {
+                        let event_id = unsafe { (*event_ptr).event_id };
+                        if event_id == MPV_EVENT_SHUTDOWN {
+                            instance.alive.store(false, Ordering::SeqCst);
+                            break;
+                        }
+                        if event_id == MPV_EVENT_FILE_LOADED {
+                            file_loaded_evt = true;
+                        }
+                        if event_id == MPV_EVENT_PLAYBACK_RESTART {
+                            playback_restart_evt = true;
+                        }
+                    }
+
+                    let mut snapshot = instance.snapshot_state();
+
+                    // Apply pending resume seek once file-loaded / playback-restart or stream duration is ready
+                    if snapshot.active
+                        && (file_loaded_evt || playback_restart_evt || snapshot.duration_secs > 0.0)
+                    {
+                        let maybe_target = pending_resume.lock().ok().and_then(|g| *g);
+                        if let Some(target_secs) = maybe_target {
+                            if snapshot.duration_secs <= 0.0
+                                || target_secs < snapshot.duration_secs - 2.0
+                            {
+                                if (snapshot.position_secs - target_secs).abs() <= 3.0 {
+                                    if let Ok(mut g) = pending_resume.lock() {
+                                        *g = None;
+                                    }
+                                } else if instance
+                                    .command(&["seek", &format!("{target_secs:.3}"), "absolute"])
+                                    .is_ok()
+                                {
+                                    if let Ok(mut g) = pending_resume.lock() {
+                                        *g = None;
+                                    }
+                                    snapshot = instance.snapshot_state();
+                                }
+                            } else if let Ok(mut g) = pending_resume.lock() {
+                                *g = None;
+                            }
+                        }
+                    }
+
+                    let is_active = snapshot.active;
+
+                    if let Ok(mut guard) = state_store.try_write() {
+                        *guard = snapshot.clone();
+                    }
+
+                    if is_active || was_active {
+                        let _ = app.emit("mpv://state", &snapshot);
+                    }
+                    was_active = is_active;
+                }
+            });
+    }
+
+    async fn ensure_embed_window(&self, app: &AppHandle) -> Result<Option<i64>, String> {
+        #[cfg(target_os = "windows")]
+        {
+            let existing = self.child_hwnd.load(Ordering::SeqCst);
+            if existing != 0 {
+                return Ok(Some(existing as i64));
+            }
+
+            let window = app
+                .get_webview_window("main")
+                .ok_or_else(|| "Main application window not found".to_string())?;
+            let raw_handle = window
+                .window_handle()
+                .map_err(|e| format!("Failed to obtain window handle: {e}"))?;
+            let parent_hwnd_val: isize = match raw_handle.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get(),
+                _ => return Err("Unsupported window handle type on Windows".to_string()),
+            };
+
+            let initial_bounds = self
+                .bounds
+                .lock()
+                .ok()
+                .and_then(|b| *b);
+
+            let (tx, rx) = std::sync::mpsc::channel::<Result<isize, String>>();
+            app.run_on_main_thread(move || {
+                let res = unsafe { win32_embed::create_child_hwnd(parent_hwnd_val, initial_bounds) };
+                let _ = tx.send(res);
+            })
+            .map_err(|e| format!("Failed to dispatch MPV embed creation to main thread: {e}"))?;
+
+            let child = rx
+                .recv()
+                .map_err(|e| format!("MPV embed channel failed: {e}"))??;
+            self.child_hwnd.store(child, Ordering::SeqCst);
+            Ok(Some(child as i64))
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            let window = app
+                .get_webview_window("main")
+                .ok_or_else(|| "Main application window not found".to_string())?;
+            let raw_handle = window
+                .window_handle()
+                .map_err(|e| format!("Failed to obtain window handle: {e}"))?;
+            let wid = match raw_handle.as_raw() {
+                RawWindowHandle::Xlib(h) => Some(h.window as i64),
+                RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as i64),
+                _ => None,
+            };
+            Ok(wid)
+        }
+    }
+
+    fn apply_window_bounds(&self, app: &AppHandle, bounds: MpvBounds, show: bool) -> Result<(), String> {
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd_val = self.child_hwnd.load(Ordering::SeqCst);
+            if hwnd_val == 0 {
+                return Ok(());
+            }
+            app.run_on_main_thread(move || unsafe {
+                win32_embed::set_child_bounds(hwnd_val, bounds, show);
+            })
+            .map_err(|e| format!("Failed to update MPV bounds: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = (app, bounds, show);
+        }
+        Ok(())
+    }
+
+    fn apply_window_visibility(&self, app: &AppHandle, visible: bool) -> Result<(), String> {
+        self.visible.store(visible, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        {
+            let hwnd_val = self.child_hwnd.load(Ordering::SeqCst);
+            if hwnd_val == 0 {
+                return Ok(());
+            }
+            let bounds = self.bounds.lock().ok().and_then(|b| *b);
+            app.run_on_main_thread(move || unsafe {
+                win32_embed::set_child_visible(hwnd_val, visible, bounds);
+            })
+            .map_err(|e| format!("Failed to update MPV visibility: {e}"))?;
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = app;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod win32_embed {
+    use super::{MpvBounds, Once};
+    use std::ffi::c_void;
+    use std::ptr;
+    use windows_sys::Win32::Foundation::{HWND, RECT};
+    use windows_sys::Win32::Graphics::Gdi::{GetStockObject, BLACK_BRUSH};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, GetClientRect, RegisterClassW, SetWindowPos, ShowWindow,
+        HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SW_HIDE,
+        SW_SHOWNOACTIVATE, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+    };
+
+    static REGISTER_CLASS: Once = Once::new();
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub unsafe fn create_child_hwnd(
+        parent_hwnd_val: isize,
+        initial_bounds: Option<MpvBounds>,
+    ) -> Result<isize, String> {
+        let parent_hwnd: HWND = parent_hwnd_val as *mut c_void;
+        let class_name = to_wide("StalkerPulseMpvHost");
+        let hinstance = GetModuleHandleW(ptr::null());
+
+        REGISTER_CLASS.call_once(|| {
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(DefWindowProcW);
+            wc.hInstance = hinstance;
+            wc.hbrBackground = GetStockObject(BLACK_BRUSH);
+            wc.lpszClassName = class_name.as_ptr();
+            RegisterClassW(&wc);
+        });
+
+        let bounds = if let Some(b) = initial_bounds {
+            b
+        } else {
+            let mut rect: RECT = std::mem::zeroed();
+            if GetClientRect(parent_hwnd, &mut rect) != 0 {
+                MpvBounds {
+                    x: 0,
+                    y: 0,
+                    width: (rect.right - rect.left).max(1),
+                    height: (rect.bottom - rect.top).max(1),
+                }
+            } else {
+                MpvBounds {
+                    x: 0,
+                    y: 0,
+                    width: 640,
+                    height: 360,
+                }
+            }
+        };
+
+        let title = to_wide("StalkerPulse MPV Surface");
+        let child = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+            bounds.x,
+            bounds.y,
+            bounds.width.max(1),
+            bounds.height.max(1),
+            parent_hwnd,
+            ptr::null_mut(),
+            hinstance,
+            ptr::null(),
+        );
+
+        if child.is_null() {
+            return Err("CreateWindowExW failed for embedded MPV surface".to_string());
+        }
+
+        Ok(child as isize)
+    }
+
+    pub unsafe fn set_child_bounds(hwnd_val: isize, bounds: MpvBounds, show: bool) {
+        let hwnd: HWND = hwnd_val as *mut c_void;
+        let mut flags = SWP_NOACTIVATE;
+        if show {
+            flags |= SWP_SHOWWINDOW;
+        }
+        SetWindowPos(
+            hwnd,
+            HWND_TOP,
+            bounds.x,
+            bounds.y,
+            bounds.width.max(1),
+            bounds.height.max(1),
+            flags,
+        );
+    }
+
+    pub unsafe fn set_child_visible(hwnd_val: isize, visible: bool, bounds: Option<MpvBounds>) {
+        let hwnd: HWND = hwnd_val as *mut c_void;
+        if visible {
+            if let Some(b) = bounds {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    b.x,
+                    b.y,
+                    b.width.max(1),
+                    b.height.max(1),
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            } else {
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+            }
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        } else {
+            ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+async fn sync_and_emit_state(
+    app: &AppHandle,
+    mpv: &MpvManager,
+    instance: &MpvInstance,
+) -> MpvPlaybackState {
+    let snapshot = instance.snapshot_state();
+    {
+        let mut guard = mpv.latest_state.write().await;
+        *guard = snapshot.clone();
+    }
+    let _ = app.emit("mpv://state", &snapshot);
+    snapshot
+}
+
+#[tauri::command]
+pub async fn mpv_play(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    url: String,
+    start_secs: Option<f64>,
+    bounds: Option<MpvBounds>,
+) -> Result<MpvPlaybackState, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Stream URL cannot be empty".to_string());
+    }
+
+    if let Some(b) = bounds {
+        if let Ok(mut guard) = mpv.bounds.lock() {
+            *guard = Some(b);
+        }
+    }
+
+    let instance = mpv.ensure_initialized(&app).await?;
+
+    if let Some(b) = bounds {
+        mpv.visible.store(true, Ordering::SeqCst);
+        mpv.apply_window_bounds(&app, b, true)?;
+    } else {
+        mpv.apply_window_visibility(&app, true)?;
+    }
+
+    let valid_start = start_secs.filter(|s| s.is_finite() && *s > 5.0);
+    if let Ok(mut pending) = mpv.pending_resume_secs.lock() {
+        *pending = valid_start;
+    }
+    if let Some(start) = valid_start {
+        let _ = instance.set_property_string("start", &format!("{start:.3}"));
+    } else {
+        let _ = instance.set_property_string("start", "none");
+    }
+
+    instance.set_property_flag("pause", false)?;
+    instance.command(&["loadfile", trimmed, "replace"])?;
+    let _ = instance.set_property_flag("pause", false);
+
+    Ok(sync_and_emit_state(&app, &mpv, &instance).await)
+}
+
+#[tauri::command]
+pub async fn mpv_pause_toggle(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+) -> Result<bool, String> {
+    let instance = mpv.get_active_instance()?;
+    let currently_paused = instance.get_property_flag("pause").unwrap_or(false);
+    let next_paused = !currently_paused;
+    instance.set_property_flag("pause", next_paused)?;
+
+    sync_and_emit_state(&app, &mpv, &instance).await;
+    Ok(next_paused)
+}
+
+#[tauri::command]
+pub async fn mpv_seek(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    seconds: f64,
+    relative: Option<bool>,
+) -> Result<(), String> {
+    if !seconds.is_finite() {
+        return Err("Seek target must be a finite number".to_string());
+    }
+    let instance = mpv.get_active_instance()?;
+    let mode = if relative.unwrap_or(false) {
+        "relative"
+    } else {
+        "absolute"
+    };
+    let target = format!("{seconds:.3}");
+    instance.command(&["seek", &target, mode])?;
+
+    sync_and_emit_state(&app, &mpv, &instance).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mpv_set_volume(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    level: f64,
+) -> Result<f64, String> {
+    if !level.is_finite() {
+        return Err("Volume level must be a finite number".to_string());
+    }
+    let clamped = level.clamp(0.0, 150.0);
+    let instance = mpv.get_active_instance()?;
+    instance.set_property_f64("volume", clamped)?;
+
+    sync_and_emit_state(&app, &mpv, &instance).await;
+    Ok(clamped)
+}
+
+#[tauri::command]
+pub async fn mpv_set_audio_track(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    id: i64,
+) -> Result<(), String> {
+    let instance = mpv.get_active_instance()?;
+    if id <= 0 {
+        instance.set_property_string("aid", "no")?;
+    } else {
+        instance.set_property_i64("aid", id)?;
+    }
+
+    sync_and_emit_state(&app, &mpv, &instance).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mpv_set_subtitle_track(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    id: i64,
+) -> Result<(), String> {
+    let instance = mpv.get_active_instance()?;
+    if id <= 0 {
+        instance.set_property_string("sid", "no")?;
+    } else {
+        instance.set_property_i64("sid", id)?;
+    }
+
+    sync_and_emit_state(&app, &mpv, &instance).await;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mpv_load_subtitle(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    path: String,
+) -> Result<MpvPlaybackState, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("Subtitle path cannot be empty".to_string());
+    }
+    let instance = mpv.get_active_instance()?;
+    instance.command(&["sub-add", trimmed, "select"])?;
+
+    Ok(sync_and_emit_state(&app, &mpv, &instance).await)
+}
+
+#[tauri::command]
+pub async fn mpv_stop(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+) -> Result<(), String> {
+    let _ = mpv.apply_window_visibility(&app, false);
+    if let Ok(instance) = mpv.get_active_instance() {
+        let _ = instance.command(&["stop"]);
+        let mut snapshot = instance.snapshot_state();
+        snapshot.active = false;
+        {
+            let mut guard = mpv.latest_state.write().await;
+            *guard = snapshot.clone();
+        }
+        let _ = app.emit("mpv://state", &snapshot);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn mpv_get_state(mpv: State<'_, Arc<MpvManager>>) -> Result<MpvPlaybackState, String> {
+    if let Ok(instance) = mpv.get_active_instance() {
+        let snapshot = instance.snapshot_state();
+        let mut guard = mpv.latest_state.write().await;
+        *guard = snapshot.clone();
+        return Ok(snapshot);
+    }
+
+    // Check library availability without failing if not yet initialized
+    match LibMpvApi::load() {
+        Ok(_) => {
+            let mut state = mpv.latest_state.read().await.clone();
+            state.available = true;
+            state.error = None;
+            Ok(state)
+        }
+        Err(err) => {
+            let mut state = mpv.latest_state.read().await.clone();
+            state.available = false;
+            state.active = false;
+            state.error = Some(err);
+            Ok(state)
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn mpv_set_bounds(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) -> Result<(), String> {
+    let bounds = MpvBounds {
+        x,
+        y,
+        width: width.max(1),
+        height: height.max(1),
+    };
+    if let Ok(mut guard) = mpv.bounds.lock() {
+        *guard = Some(bounds);
+    }
+    let show = mpv.visible.load(Ordering::SeqCst);
+    mpv.apply_window_bounds(&app, bounds, show)
+}
+
+#[tauri::command]
+pub async fn mpv_set_visible(
+    app: AppHandle,
+    mpv: State<'_, Arc<MpvManager>>,
+    visible: bool,
+) -> Result<(), String> {
+    mpv.apply_window_visibility(&app, visible)
+}

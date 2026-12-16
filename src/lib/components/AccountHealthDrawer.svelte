@@ -10,7 +10,7 @@
     Globe,
     ShieldCheck,
   } from 'lucide-svelte';
-  import { api } from '../api';
+  import { api, formatDaysRemaining, formatExpiryDisplay } from '../api';
   import type { PortalDiagnosticsReport, PortalProfile } from '../types';
 
   interface Props {
@@ -39,18 +39,9 @@
     }
   }
 
-  function daysRemaining(expiresAt: string | null | undefined): string | null {
-    if (!expiresAt) return null;
-    if (expiresAt.toLowerCase().includes('unlimited')) return 'Unlimited';
-    const ts = Date.parse(expiresAt.replace(' UTC', 'Z'));
-    if (Number.isNaN(ts)) return null;
-    const diffDays = Math.ceil((ts - Date.now()) / (1000 * 60 * 60 * 24));
-    if (diffDays < 0) return 'Expired';
-    return `${diffDays}d left`;
-  }
-
   let acct = $derived.by(() => report?.account_info ?? portal?.account_info ?? null);
-  let remaining = $derived(daysRemaining(acct?.expires_at));
+  let formattedExpiry = $derived(formatExpiryDisplay(acct?.expires_at));
+  let remaining = $derived(formatDaysRemaining(acct?.expires_at));
 </script>
 
 {#if open}
@@ -113,10 +104,12 @@
                   <Clock class="h-3 w-3" /> Expires
                 </div>
                 <div class="mt-0.5 font-medium text-white">
-                  {acct?.expires_at ?? 'N/A'}
+                  {formattedExpiry}
                 </div>
-                {#if remaining}
-                  <div class="mt-0.5 text-[10px] text-emerald-400">{remaining}</div>
+                {#if remaining && remaining !== formattedExpiry}
+                  <div class="mt-0.5 text-[10px] {remaining === 'Expired' ? 'text-rose-400' : 'text-emerald-400'}">
+                    {remaining}
+                  </div>
                 {/if}
               </div>
 

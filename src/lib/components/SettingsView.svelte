@@ -4,7 +4,7 @@
   import { check, type Update } from '@tauri-apps/plugin-updater';
   import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download } from 'lucide-svelte';
   import { api, formatOffsetLabel } from '../api';
-  import type { AppSettings, PortalProfile, VlcStatus } from '../types';
+  import type { AppSettings, DefaultPlayer, PortalProfile, VlcStatus } from '../types';
   import PinModal from './PinModal.svelte';
 
   interface Props {
@@ -25,10 +25,17 @@
     onNotify,
   }: Props = $props();
 
-  let defaultToVlc = $state(settings.default_to_vlc);
-  let proxyVlcStreams = $state(settings.proxy_vlc_streams ?? true);
-  let vlcCustomPath = $state(settings.vlc_custom_path ?? '');
-  let recordingsDir = $state(settings.recordings_dir ?? '');
+  function resolvePlayerSetting(s: AppSettings): DefaultPlayer {
+    if (s.default_player === 'vlc' || s.default_player === 'mpv' || s.default_player === 'built-in') {
+      return s.default_player;
+    }
+    return s.default_to_vlc ? 'vlc' : 'built-in';
+  }
+
+  let defaultPlayer: DefaultPlayer = $state('built-in');
+  let proxyVlcStreams = $state(true);
+  let vlcCustomPath = $state('');
+  let recordingsDir = $state('');
   let vlcStatus: VlcStatus | null = $state(null);
   let pinEnabled = $state(false);
   let pinModalOpen = $state(false);
@@ -36,6 +43,13 @@
   let appVersion = $state('1.0.0');
   let checkingUpdates = $state(false);
   let saving = $state(false);
+
+  $effect(() => {
+    defaultPlayer = resolvePlayerSetting(settings);
+    proxyVlcStreams = settings.proxy_vlc_streams ?? true;
+    vlcCustomPath = settings.vlc_custom_path ?? '';
+    recordingsDir = settings.recordings_dir ?? '';
+  });
 
   onMount(async () => {
     const [vlc, hasPin, ver] = await Promise.all([
@@ -69,7 +83,8 @@
     saving = true;
     try {
       const updated = await api.updateAppSettings({
-        default_to_vlc: defaultToVlc,
+        default_to_vlc: defaultPlayer === 'vlc',
+        default_player: defaultPlayer,
         vlc_custom_path: vlcCustomPath.trim() ? vlcCustomPath.trim() : null,
         auto_refresh_epg_secs: settings.auto_refresh_epg_secs,
         proxy_vlc_streams: proxyVlcStreams,
@@ -121,19 +136,46 @@
         {/if}
       </div>
 
-      <label class="flex cursor-pointer items-center justify-between rounded-xl border border-surface-800 bg-surface-850 p-3.5">
+      <div class="rounded-xl border border-surface-800 bg-surface-850 p-3.5 space-y-2.5">
         <div>
-          <div class="text-xs font-semibold text-white">Default to External VLC Player</div>
+          <div class="text-xs font-semibold text-white">Default Video Player</div>
           <div class="text-[11px] text-slate-400">
-            Offloads all video decoding and buffering out of the WebView process to minimize RAM.
+            Choose which player opens when clicking Play, Resume, or Next Episode across Live TV, Movies, Series, and Favorites.
           </div>
         </div>
-        <input
-          type="checkbox"
-          bind:checked={defaultToVlc}
-          class="h-4 w-4 accent-accent-500"
-        />
-      </label>
+        <div class="grid grid-cols-1 gap-2 sm:grid-cols-3">
+          <button
+            type="button"
+            onclick={() => (defaultPlayer = 'built-in')}
+            class="rounded-lg border px-3 py-2 text-left text-xs transition-colors {defaultPlayer === 'built-in'
+              ? 'border-accent-500 bg-accent-500/15 text-white'
+              : 'border-surface-700 bg-surface-900 text-slate-300 hover:border-surface-600'}"
+          >
+            <div class="font-semibold">Built-in (libmpv)</div>
+            <div class="text-[10px] text-slate-400">Embedded HW decode + fallback</div>
+          </button>
+          <button
+            type="button"
+            onclick={() => (defaultPlayer = 'vlc')}
+            class="rounded-lg border px-3 py-2 text-left text-xs transition-colors {defaultPlayer === 'vlc'
+              ? 'border-accent-500 bg-accent-500/15 text-white'
+              : 'border-surface-700 bg-surface-900 text-slate-300 hover:border-surface-600'}"
+          >
+            <div class="font-semibold">External VLC</div>
+            <div class="text-[10px] text-slate-400">Low-RAM detached VLC</div>
+          </button>
+          <button
+            type="button"
+            onclick={() => (defaultPlayer = 'mpv')}
+            class="rounded-lg border px-3 py-2 text-left text-xs transition-colors {defaultPlayer === 'mpv'
+              ? 'border-accent-500 bg-accent-500/15 text-white'
+              : 'border-surface-700 bg-surface-900 text-slate-300 hover:border-surface-600'}"
+          >
+            <div class="font-semibold">External MPV</div>
+            <div class="text-[10px] text-slate-400">Standalone mpv in PATH</div>
+          </button>
+        </div>
+      </div>
 
       <label class="flex cursor-pointer items-center justify-between rounded-xl border border-surface-800 bg-surface-850 p-3.5">
         <div>

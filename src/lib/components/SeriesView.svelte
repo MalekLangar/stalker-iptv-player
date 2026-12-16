@@ -89,7 +89,9 @@
 
   let miniPlayerUrl: string | null = $state(null);
   let miniPlayerTitle = $state('');
+  let miniPlayerStartSecs = $state(0);
   let playingEpisode: EpisodeItem | null = $state(null);
+  let resumeEntryContext: WatchProgressEntry | null = $state(null);
   let playbackBusy = $state(false);
   let copyingEpisodeId: string | null = $state(null);
   let miniPlayerRef: ReturnType<typeof MiniPlayer> | undefined = $state();
@@ -290,19 +292,27 @@
     durationSecs: number,
     completed = false
   ) {
-    if (!selectedSeries) return;
+    const seriesId = selectedSeries?.id ?? ep.series_id ?? resumeEntryContext?.series_id;
+    if (!seriesId) return;
     const seasonLabel = activeSeason?.name ? `${activeSeason.name} ` : '';
-    const fullTitle = `${selectedSeries.name} - ${seasonLabel}E${ep.episode_number}`;
+    const fullTitle = selectedSeries
+      ? `${selectedSeries.name} - ${seasonLabel}E${ep.episode_number}`
+      : (resumeEntryContext?.title ?? ep.title);
+    const poster = selectedSeries?.poster ?? resumeEntryContext?.poster ?? null;
     try {
       watchProgress = await api.upsertWatchProgress({
         portal_id: portal.id,
         item_id: ep.id,
         media_type: 'episode',
-        series_id: selectedSeries.id,
-        season_num: parseSeasonNum(activeSeason),
+        series_id: seriesId,
+        season_id: ep.season_id || activeSeason?.id || resumeEntryContext?.season_id || null,
+        season_num: parseSeasonNum(activeSeason) ?? resumeEntryContext?.season_num ?? null,
         episode_num: ep.episode_number,
+        is_episode: ep.is_episode,
+        uses_inline_series: ep.uses_inline_series,
+        episode_media_type: ep.media_type || resumeEntryContext?.episode_media_type || null,
         title: fullTitle,
-        poster: selectedSeries.poster,
+        poster,
         cmd: ep.cmd,
         position_secs: positionSecs,
         duration_secs: durationSecs,
@@ -336,31 +346,41 @@
   }
 
   async function handleResumeEpisode(entry: WatchProgressEntry) {
+    if (playbackBusy) return;
     const ep: EpisodeItem = {
       id: entry.item_id,
       series_id: entry.series_id ?? '',
-      season_id: entry.season_num != null ? String(entry.season_num) : '',
+      season_id: entry.season_id ?? (entry.season_num != null ? String(entry.season_num) : ''),
       episode_number: entry.episode_num ?? 1,
       title: entry.title,
       cmd: entry.cmd,
-      is_episode: true,
-      uses_inline_series: false,
-      media_type: 'series',
+      is_episode: entry.is_episode ?? !entry.cmd?.trim(),
+      uses_inline_series: entry.uses_inline_series ?? false,
+      media_type: entry.episode_media_type ?? 'series',
     };
+    playbackBusy = true;
     try {
+      await stopActiveMiniPlayer();
       const res = await api.playEpisode({
         episode: ep,
         title: entry.title,
         poster: entry.poster ?? null,
-        forceVlc: true,
       });
       if (res.launched_vlc) {
-        onNotify(`Playing "${entry.title}" in VLC`);
-      } else if (res.vlc_error) {
-        onNotify(res.vlc_error, true);
+        onNotify(`Playing "${entry.title}" in external player`);
+      } else {
+        if (res.vlc_error) onNotify(res.vlc_error, true);
+        playingEpisode = ep;
+        resumeEntryContext = entry;
+        miniPlayerStartSecs =
+          res.resume_position_secs ?? (entry.position_secs > 5 ? entry.position_secs : 0);
+        miniPlayerTitle = res.title;
+        miniPlayerUrl = res.proxy_url;
       }
     } catch (err) {
       onNotify(String(err), true);
+    } finally {
+      playbackBusy = false;
     }
   }
 
@@ -493,7 +513,9 @@
     seasonSeq += 1;
     miniPlayerRef?.destroyPlayer();
     miniPlayerUrl = null;
+    miniPlayerStartSecs = 0;
     playingEpisode = null;
+    resumeEntryContext = null;
     selectedSeries = null;
     await tick();
     requestAnimationFrame(() => {
@@ -533,14 +555,18 @@
     }
   }
 
-  async function playEpisode(ep: EpisodeItem, forceVlc: boolean) {
+  async function playEpisode(ep: EpisodeItem, forceVlc?: boolean) {
     if (!selectedSeries || playbackBusy) return;
     playbackBusy = true;
     playingEpisode = ep;
+    resumeEntryContext = null;
     const seasonLabel = activeSeason?.name ? `${activeSeason.name} ` : '';
     const fullTitle = `${selectedSeries.name} - ${seasonLabel}E${ep.episode_number}`;
     try {
       await stopActiveMiniPlayer();
+      const existingProgress = watchProgress.find(
+        (w) => w.media_type === 'episode' && w.item_id === ep.id
+      );
       const res = await api.playEpisode({
         episode: ep,
         title: fullTitle,
@@ -548,10 +574,17 @@
         forceVlc,
       });
       if (res.launched_vlc) {
-        onNotify(`Playing "${fullTitle}" in VLC`);
-        recordEpisodeProgress(ep, 1, 0, true);
+        onNotify(`Playing "${fullTitle}" in external player`);
+        if (!existingProgress || existingProgress.position_secs <= 5) {
+          recordEpisodeProgress(ep, 1, 0, false);
+        }
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
+        miniPlayerStartSecs =
+          res.resume_position_secs ??
+          (existingProgress && !existingProgress.completed && existingProgress.position_secs > 5
+            ? existingProgress.position_secs
+            : 0);
         miniPlayerTitle = res.title;
         miniPlayerUrl = res.proxy_url;
       }
@@ -593,9 +626,9 @@
 
 {#if selectedSeries}
   {@const detailPoster = trackThumbnailUrl(selectedSeries.poster)}
-  <div class="flex h-full min-h-0 flex-col overflow-hidden bg-surface-950">
+  <div class="flex h-full min-h-0 flex-col overflow-hidden {miniPlayerUrl ? 'bg-transparent' : 'bg-surface-950'}">
     <!-- Top Back Bar -->
-    <div class="flex shrink-0 items-center justify-between gap-3 border-b border-surface-700/70 bg-surface-900/80 px-5 py-3">
+    <div class="z-10 flex shrink-0 items-center justify-between gap-3 border-b border-surface-700/70 bg-surface-900/90 px-5 py-3">
       <div class="flex min-w-0 items-center gap-3">
         <button
           type="button"
@@ -621,216 +654,265 @@
       </button>
     </div>
 
-    <!-- Series Metadata + Season Selector -->
-    <div class="shrink-0 border-b border-surface-800 bg-surface-900/40 px-5 py-4 space-y-4">
-      <div class="flex flex-col gap-4 sm:flex-row">
-        <div class="h-36 w-24 shrink-0 overflow-hidden rounded-xl border border-surface-800 bg-surface-850 flex items-center justify-center">
-          {#if detailPoster}
-            <img
-              src={detailPoster}
-              alt={selectedSeries.name}
-              width="96"
-              height="144"
-              loading="lazy"
-              decoding="async"
-              referrerpolicy="no-referrer"
-              class="h-full w-full object-cover"
-              onerror={(e) => {
-                markImageFailed(selectedSeries?.poster);
-                (e.currentTarget as HTMLImageElement).style.display = 'none';
-              }}
-            />
-          {:else}
-            <Clapperboard class="h-7 w-7 text-slate-600" />
-          {/if}
-        </div>
-
-        <div class="min-w-0 flex-1 space-y-2">
-          <div class="flex flex-wrap items-center gap-2 text-xs text-slate-300">
-            {#if selectedSeries.year}
-              <span class="rounded bg-surface-800 px-2 py-0.5 font-mono">{selectedSeries.year}</span>
-            {/if}
-            {#if selectedSeries.rating}
-              <span class="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-amber-300">
-                ★ {selectedSeries.rating}
-              </span>
-            {/if}
-            {#if selectedSeries.genres}
-              <span class="rounded bg-surface-800 px-2 py-0.5">{selectedSeries.genres}</span>
-            {/if}
-          </div>
-
-          <p class="line-clamp-3 text-xs leading-relaxed text-slate-300">
-            {selectedSeries.description || 'No synopsis available for this series.'}
-          </p>
-
-          {#if selectedSeries.director || selectedSeries.actors}
-            <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-400">
-              {#if selectedSeries.director}
-                <span class="truncate max-w-sm">
-                  <strong class="text-slate-300">Director:</strong> {selectedSeries.director}
-                </span>
-              {/if}
-              {#if selectedSeries.actors}
-                <span class="truncate max-w-md">
-                  <strong class="text-slate-300">Cast:</strong> {selectedSeries.actors}
-                </span>
+    <div class="flex flex-1 min-h-0 flex-col lg:flex-row overflow-hidden">
+      <!-- Left Column: Series Metadata, Season Selector, and Scrollable Episodes -->
+      <div class="flex min-h-0 flex-1 min-w-0 flex-col overflow-hidden">
+        <!-- Series Metadata + Season Selector -->
+        <div class="shrink-0 border-b border-surface-800 bg-surface-900/40 px-5 py-4 space-y-3">
+          <div class="flex flex-col gap-4 sm:flex-row">
+            <div class="h-32 w-22 shrink-0 overflow-hidden rounded-xl border border-surface-800 bg-surface-850 flex items-center justify-center">
+              {#if detailPoster}
+                <img
+                  src={detailPoster}
+                  alt={selectedSeries.name}
+                  width="88"
+                  height="128"
+                  loading="lazy"
+                  decoding="async"
+                  referrerpolicy="no-referrer"
+                  class="h-full w-full object-cover"
+                  onerror={(e) => {
+                    markImageFailed(selectedSeries?.poster);
+                    (e.currentTarget as HTMLImageElement).style.display = 'none';
+                  }}
+                />
+              {:else}
+                <Clapperboard class="h-7 w-7 text-slate-600" />
               {/if}
             </div>
-          {/if}
-        </div>
-      </div>
 
-      <MiniPlayer
-        bind:this={miniPlayerRef}
-        streamUrl={miniPlayerUrl}
-        title={miniPlayerTitle}
-        onOpenInVlc={() => playingEpisode && playEpisode(playingEpisode, true)}
-        onClose={() => (miniPlayerUrl = null)}
-        onProgress={(pos, dur) => playingEpisode && recordEpisodeProgress(playingEpisode, pos, dur)}
-      />
-
-      <!-- Season Selector -->
-      {#if loadingSeasons}
-        <div class="flex items-center gap-2 py-1 text-xs text-slate-400">
-          <Loader2 class="h-4 w-4 animate-spin text-accent-400" /> Loading seasons...
-        </div>
-      {:else if seasonsError}
-        <div class="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs text-rose-200">
-          <AlertCircle class="h-4 w-4 shrink-0 text-rose-400" />
-          <span class="truncate">{seasonsError}</span>
-        </div>
-      {:else if seasons.length === 0}
-        <div class="rounded-xl border border-dashed border-surface-700 px-4 py-3 text-xs text-slate-400">
-          No seasons were returned by this portal for this series.
-        </div>
-      {:else}
-        <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5">
-          {#each seasons as season (season.id)}
-            {@const active = activeSeason?.id === season.id}
-            <button
-              type="button"
-              onclick={() => selectedSeries && chooseSeason(selectedSeries.id, season)}
-              class="shrink-0 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors {active
-                ? 'bg-accent-500 text-white'
-                : 'bg-surface-850 text-slate-300 hover:bg-surface-800 hover:text-white'}"
-            >
-              {season.name}
-            </button>
-          {/each}
-        </div>
-      {/if}
-    </div>
-
-    <!-- Scrollable Episodes List -->
-    <div class="flex flex-1 min-h-0 flex-col overflow-hidden px-5 py-3">
-      <div class="mb-2 flex shrink-0 items-center justify-between">
-        <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">
-          {activeSeason ? `${activeSeason.name} Episodes` : 'Episodes'}
-          {#if !loadingEpisodes && episodes.length > 0}
-            <span class="ml-1.5 rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
-              {episodes.length}
-            </span>
-          {/if}
-        </span>
-
-        {#if nextUnwatchedEpisode}
-          <button
-            type="button"
-            onclick={() => nextUnwatchedEpisode && playEpisode(nextUnwatchedEpisode, true)}
-            class="flex items-center gap-1.5 rounded-lg bg-accent-500/20 px-3 py-1 text-xs font-semibold text-accent-300 hover:bg-accent-500 hover:text-white"
-          >
-            <SkipForward class="h-3.5 w-3.5" />
-            Next Episode (E{nextUnwatchedEpisode.episode_number})
-          </button>
-        {/if}
-      </div>
-
-      <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-1.5 pr-1">
-        {#if loadingEpisodes}
-          <div class="flex items-center gap-2 py-8 text-xs text-slate-400">
-            <Loader2 class="h-4 w-4 animate-spin text-accent-400" /> Loading episodes...
-          </div>
-        {:else if episodesError}
-          <div class="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200">
-            <AlertCircle class="h-4 w-4 shrink-0 text-rose-400" />
-            <span>{episodesError}</span>
-          </div>
-        {:else if !loadingSeasons && seasons.length > 0 && episodes.length === 0}
-          <div class="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-surface-700 py-10 text-center text-xs text-slate-400">
-            <Film class="h-6 w-6 text-slate-600" />
-            <span>No episodes found for {activeSeason?.name ?? 'this season'}.</span>
-          </div>
-        {:else}
-          {#each episodes as ep (ep.id)}
-            {@const isWatched = watchedEpisodeIds.has(ep.id)}
-            <div
-              class="flex h-[56px] shrink-0 items-center justify-between gap-3 rounded-xl border px-3.5 {isWatched
-                ? 'border-emerald-500/30 bg-surface-900/70'
-                : 'border-surface-800 bg-surface-900 hover:border-surface-700'}"
-            >
-              <div class="flex min-w-0 items-center gap-3">
-                <span
-                  class="flex h-7 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-800 font-mono text-xs font-bold text-accent-300"
-                >
-                  E{ep.episode_number}
-                </span>
-                <span class="truncate text-xs font-medium text-white" title={ep.title}>
-                  {ep.title}
-                </span>
-                {#if isWatched}
-                  <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
-                    <CheckCircle2 class="h-3 w-3" /> Watched
+            <div class="min-w-0 flex-1 space-y-2">
+              <div class="flex flex-wrap items-center gap-2 text-xs text-slate-300">
+                {#if selectedSeries.year}
+                  <span class="rounded bg-surface-800 px-2 py-0.5 font-mono">{selectedSeries.year}</span>
+                {/if}
+                {#if selectedSeries.rating}
+                  <span class="rounded bg-amber-500/15 px-2 py-0.5 font-mono text-amber-300">
+                    ★ {selectedSeries.rating}
                   </span>
+                {/if}
+                {#if selectedSeries.genres}
+                  <span class="rounded bg-surface-800 px-2 py-0.5">{selectedSeries.genres}</span>
                 {/if}
               </div>
 
-              <div class="flex shrink-0 items-center gap-1.5">
-                <button
-                  type="button"
-                  onclick={() => handleToggleEpisodeWatched(ep)}
-                  title={isWatched ? 'Mark Unwatched' : 'Mark Watched'}
-                  class="rounded-lg border p-1.5 {isWatched
-                    ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
-                    : 'border-surface-700 bg-surface-850 text-slate-400 hover:text-white'}"
-                >
-                  <CheckCircle2 class="h-3.5 w-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onclick={() => playEpisode(ep, true)}
-                  disabled={playbackBusy}
-                  class="flex items-center gap-1 rounded-lg bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-400 disabled:opacity-50"
-                >
-                  <ExternalLink class="h-3 w-3" /> Play in VLC
-                </button>
-                <button
-                  type="button"
-                  onclick={() => handleCopyEpisodeUrl(ep)}
-                  disabled={copyingEpisodeId === ep.id || playbackBusy}
-                  title="Resolve and copy episode stream URL"
-                  class="flex items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
-                >
-                  <Copy class="h-3 w-3" />
-                  {copyingEpisodeId === ep.id ? 'Copying...' : 'Copy URL'}
-                </button>
-                <button
-                  type="button"
-                  onclick={() => playEpisode(ep, false)}
-                  disabled={playbackBusy}
-                  class="flex items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
-                >
-                  <Play class="h-3 w-3" /> Built-in
-                </button>
-              </div>
+              <p class="line-clamp-3 text-xs leading-relaxed text-slate-300">
+                {selectedSeries.description || 'No synopsis available for this series.'}
+              </p>
+
+              {#if selectedSeries.director || selectedSeries.actors}
+                <div class="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-slate-400">
+                  {#if selectedSeries.director}
+                    <span class="truncate max-w-sm">
+                      <strong class="text-slate-300">Director:</strong> {selectedSeries.director}
+                    </span>
+                  {/if}
+                  {#if selectedSeries.actors}
+                    <span class="truncate max-w-md">
+                      <strong class="text-slate-300">Cast:</strong> {selectedSeries.actors}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
             </div>
-          {/each}
-        {/if}
+          </div>
+
+          <!-- Season Selector -->
+          {#if loadingSeasons}
+            <div class="flex items-center gap-2 py-1 text-xs text-slate-400">
+              <Loader2 class="h-4 w-4 animate-spin text-accent-400" /> Loading seasons...
+            </div>
+          {:else if seasonsError}
+            <div class="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-3.5 py-2 text-xs text-rose-200">
+              <AlertCircle class="h-4 w-4 shrink-0 text-rose-400" />
+              <span class="truncate">{seasonsError}</span>
+            </div>
+          {:else if seasons.length === 0}
+            <div class="rounded-xl border border-dashed border-surface-700 px-4 py-3 text-xs text-slate-400">
+              No seasons were returned by this portal for this series.
+            </div>
+          {:else}
+            <div class="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+              {#each seasons as season (season.id)}
+                {@const active = activeSeason?.id === season.id}
+                <button
+                  type="button"
+                  onclick={() => selectedSeries && chooseSeason(selectedSeries.id, season)}
+                  class="shrink-0 rounded-xl px-3 py-1.5 text-xs font-semibold transition-colors {active
+                    ? 'bg-accent-500 text-white'
+                    : 'bg-surface-850 text-slate-300 hover:bg-surface-800 hover:text-white'}"
+                >
+                  {season.name}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Scrollable Episodes List -->
+        <div class="flex flex-1 min-h-0 flex-col overflow-hidden px-5 py-3">
+          <div class="mb-2 flex shrink-0 items-center justify-between">
+            <span class="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              {activeSeason ? `${activeSeason.name} Episodes` : 'Episodes'}
+              {#if !loadingEpisodes && episodes.length > 0}
+                <span class="ml-1.5 rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-300">
+                  {episodes.length}
+                </span>
+              {/if}
+            </span>
+
+            {#if nextUnwatchedEpisode}
+              <button
+                type="button"
+                onclick={() => nextUnwatchedEpisode && playEpisode(nextUnwatchedEpisode)}
+                class="flex items-center gap-1.5 rounded-lg bg-accent-500/20 px-3 py-1 text-xs font-semibold text-accent-300 hover:bg-accent-500 hover:text-white"
+              >
+                <SkipForward class="h-3.5 w-3.5" />
+                Next Episode (E{nextUnwatchedEpisode.episode_number})
+              </button>
+            {/if}
+          </div>
+
+          <div class="flex-1 min-h-0 overflow-y-auto overscroll-contain space-y-1.5 pr-1">
+            {#if loadingEpisodes}
+              <div class="flex items-center gap-2 py-8 text-xs text-slate-400">
+                <Loader2 class="h-4 w-4 animate-spin text-accent-400" /> Loading episodes...
+              </div>
+            {:else if episodesError}
+              <div class="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-950/40 px-4 py-3 text-xs text-rose-200">
+                <AlertCircle class="h-4 w-4 shrink-0 text-rose-400" />
+                <span>{episodesError}</span>
+              </div>
+            {:else if !loadingSeasons && seasons.length > 0 && episodes.length === 0}
+              <div class="flex flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-surface-700 py-10 text-center text-xs text-slate-400">
+                <Film class="h-6 w-6 text-slate-600" />
+                <span>No episodes found for {activeSeason?.name ?? 'this season'}.</span>
+              </div>
+            {:else}
+              {#each episodes as ep (ep.id)}
+                {@const isWatched = watchedEpisodeIds.has(ep.id)}
+                <div
+                  class="flex h-[56px] shrink-0 items-center justify-between gap-3 rounded-xl border px-3.5 {isWatched
+                    ? 'border-emerald-500/30 bg-surface-900/70'
+                    : 'border-surface-800 bg-surface-900 hover:border-surface-700'}"
+                >
+                  <div class="flex min-w-0 items-center gap-3">
+                    <span
+                      class="flex h-7 w-9 shrink-0 items-center justify-center rounded-lg bg-surface-800 font-mono text-xs font-bold text-accent-300"
+                    >
+                      E{ep.episode_number}
+                    </span>
+                    <span class="truncate text-xs font-medium text-white" title={ep.title}>
+                      {ep.title}
+                    </span>
+                    {#if isWatched}
+                      <span class="inline-flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300">
+                        <CheckCircle2 class="h-3 w-3" /> Watched
+                      </span>
+                    {/if}
+                  </div>
+
+                  <div class="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onclick={() => handleToggleEpisodeWatched(ep)}
+                      title={isWatched ? 'Mark Unwatched' : 'Mark Watched'}
+                      class="rounded-lg border p-1.5 {isWatched
+                        ? 'border-emerald-500/40 bg-emerald-500/15 text-emerald-300'
+                        : 'border-surface-700 bg-surface-850 text-slate-400 hover:text-white'}"
+                    >
+                      <CheckCircle2 class="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => playEpisode(ep)}
+                      disabled={playbackBusy}
+                      class="flex items-center gap-1 rounded-lg bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-400 disabled:opacity-50"
+                    >
+                      <Play class="h-3 w-3" /> Play
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => playEpisode(ep, true)}
+                      disabled={playbackBusy}
+                      title="Play in external VLC"
+                      class="flex items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
+                    >
+                      <ExternalLink class="h-3 w-3" /> VLC
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => handleCopyEpisodeUrl(ep)}
+                      disabled={copyingEpisodeId === ep.id || playbackBusy}
+                      title="Resolve and copy episode stream URL"
+                      class="flex items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
+                    >
+                      <Copy class="h-3 w-3" />
+                      {copyingEpisodeId === ep.id ? 'Copying...' : 'Copy'}
+                    </button>
+                    <button
+                      type="button"
+                      onclick={() => playEpisode(ep, false)}
+                      disabled={playbackBusy}
+                      title="Play in Built-in Player"
+                      class="flex items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-surface-800 disabled:opacity-50"
+                    >
+                      <Play class="h-3 w-3" /> Built-in
+                    </button>
+                  </div>
+                </div>
+              {/each}
+            {/if}
+          </div>
+        </div>
       </div>
+
+      <!-- Right Pinned Player Pane (transparent over native libmpv surface, never overlaps episodes) -->
+      {#if miniPlayerUrl}
+        <div
+          class="z-10 flex w-full shrink-0 flex-col justify-start border-b border-surface-800 bg-transparent p-4 lg:w-[460px] lg:border-b-0 lg:border-l xl:w-[540px]"
+        >
+          <MiniPlayer
+            bind:this={miniPlayerRef}
+            streamUrl={miniPlayerUrl}
+            title={miniPlayerTitle}
+            isLive={false}
+            startSecs={miniPlayerStartSecs}
+            onOpenInVlc={() => playingEpisode && playEpisode(playingEpisode, true)}
+            onClose={() => {
+              miniPlayerUrl = null;
+              miniPlayerStartSecs = 0;
+              playingEpisode = null;
+            }}
+            onProgress={(pos, dur) => playingEpisode && recordEpisodeProgress(playingEpisode, pos, dur)}
+          />
+        </div>
+      {/if}
     </div>
   </div>
 {:else}
-  <div class="flex h-full min-h-0 flex-col overflow-hidden">
+  <div class="flex h-full min-h-0 flex-col overflow-hidden {miniPlayerUrl ? 'bg-transparent' : ''}">
+    {#if miniPlayerUrl}
+      <div class="z-10 shrink-0 border-b border-surface-800 bg-transparent px-5 py-3">
+        <div class="mx-auto w-full max-w-3xl bg-transparent">
+          <MiniPlayer
+            bind:this={miniPlayerRef}
+            streamUrl={miniPlayerUrl}
+            title={miniPlayerTitle}
+            isLive={false}
+            startSecs={miniPlayerStartSecs}
+            onOpenInVlc={() => playingEpisode && playEpisode(playingEpisode, true)}
+            onClose={() => {
+              miniPlayerUrl = null;
+              miniPlayerStartSecs = 0;
+              playingEpisode = null;
+              resumeEntryContext = null;
+            }}
+            onProgress={(pos, dur) => playingEpisode && recordEpisodeProgress(playingEpisode, pos, dur)}
+          />
+        </div>
+      </div>
+    {/if}
     <div class="shrink-0 border-b border-surface-700/70 bg-surface-900/70 px-5 py-3 space-y-2.5">
       <div class="flex items-center justify-between gap-4">
         <div class="flex items-center gap-2">

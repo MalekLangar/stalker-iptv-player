@@ -12,7 +12,7 @@
     ChevronRight,
     Terminal,
   } from 'lucide-svelte';
-  import { api, formatOffsetLabel } from '../api';
+  import { api, formatExpiryDisplay, formatOffsetLabel } from '../api';
   import type { ConnectionDiagnostic, PortalProfile, ProviderType } from '../types';
 
   interface Props {
@@ -364,7 +364,7 @@
                         <span>EPG {formatOffsetLabel(portal.epg_offset_minutes)}</span>
                         {#if portal.account_info?.expires_at}
                           <span class="text-emerald-400">
-                            Exp: {portal.account_info.expires_at}
+                            Exp: {formatExpiryDisplay(portal.account_info.expires_at)}
                           </span>
                         {/if}
                       </div>

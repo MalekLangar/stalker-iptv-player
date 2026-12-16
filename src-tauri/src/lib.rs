@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod m3u;
 pub mod models;
+pub mod mpv;
 pub mod proxy;
 pub mod stalker;
 pub mod state;
@@ -8,8 +9,10 @@ pub mod storage;
 pub mod vlc;
 pub mod xtream;
 
+use mpv::MpvManager;
 use proxy::start_streaming_proxy;
 use state::AppState;
+use std::sync::Arc;
 use std::time::Duration;
 use storage::load_store;
 use tauri::Manager;
@@ -66,6 +69,7 @@ pub fn run() {
             let _ = state_sender.send(shared_state.clone());
 
             app.manage(shared_state);
+            app.manage(Arc::new(MpvManager::new()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -112,6 +116,17 @@ pub fn run() {
             commands::upsert_watch_progress,
             commands::remove_watch_progress,
             commands::toggle_watched_status,
+            mpv::mpv_play,
+            mpv::mpv_pause_toggle,
+            mpv::mpv_seek,
+            mpv::mpv_set_volume,
+            mpv::mpv_set_audio_track,
+            mpv::mpv_set_subtitle_track,
+            mpv::mpv_load_subtitle,
+            mpv::mpv_stop,
+            mpv::mpv_get_state,
+            mpv::mpv_set_bounds,
+            mpv::mpv_set_visible,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running StalkerPulse application");

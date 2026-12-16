@@ -1,23 +1,95 @@
 <script lang="ts">
-  import { onDestroy } from 'svelte';
-  import { ExternalLink, X, Volume2, AlertTriangle } from 'lucide-svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
+  import { open as openFileDialog } from '@tauri-apps/plugin-dialog';
+  import {
+    AlertTriangle,
+    Captions,
+    ExternalLink,
+    Loader2,
+    Maximize2,
+    Minimize2,
+    Pause,
+    Play,
+    RotateCcw,
+    RotateCw,
+    Volume2,
+    VolumeX,
+    X,
+  } from 'lucide-svelte';
+  import { api } from '../api';
+  import type { MpvBounds, MpvPlaybackState } from '../types';
 
   interface Props {
     streamUrl: string | null;
     title: string;
+    isLive?: boolean;
+    backupUrls?: string[];
+    startSecs?: number;
+    onRefreshStreamUrl?: () => Promise<{ url: string; backupUrls?: string[] } | null>;
     onOpenInVlc: () => void;
     onClose: () => void;
     onProgress?: (positionSecs: number, durationSecs: number) => void;
   }
 
-  let { streamUrl, title, onOpenInVlc, onClose, onProgress }: Props = $props();
-  let lastProgressSent = 0;
+  let {
+    streamUrl,
+    title,
+    isLive = false,
+    backupUrls = [],
+    startSecs,
+    onRefreshStreamUrl,
+    onOpenInVlc,
+    onClose,
+    onProgress,
+  }: Props = $props();
 
-  let videoEl: HTMLVideoElement | undefined = $state();
+  const STALL_THRESHOLD_MS = 8000;
+  const RETRY_DELAYS_MS = [1500, 3000, 5000, 8000, 12000];
+  const MAX_RETRIES = RETRY_DELAYS_MS.length;
+  const WATCHDOG_TICK_MS = 1000;
+  const RECONNECT_GRACE_MS = 1500;
+
+  let backendMode: 'loading' | 'mpv' | 'web' = $state('loading');
+  let mpvState = $state<MpvPlaybackState | null>(null);
+  let isFullscreen = $state(false);
+  let seekDragging = $state(false);
+  let seekPreviewSecs = $state(0);
+  let volumeLevel = $state(100);
+  let lastNonZeroVolume = $state(100);
   let playerError: string | null = $state(null);
+  let mpvFallbackNotice: string | null = $state(null);
+  let reconnecting = $state(false);
+  let reconnectMessage = $state('Reconnecting stream...');
 
+  let viewportEl: HTMLDivElement | undefined = $state();
+  let videoEl: HTMLVideoElement | undefined = $state();
+
+  let lastProgressSent = 0;
+  let latestKnownPos = 0;
+  let latestKnownDur = 0;
   let activeVideoEl: HTMLVideoElement | null = null;
   let attachSeq = 0;
+  let boundsRaf = 0;
+  let unlistenMpv: UnlistenFn | null = null;
+  let resizeObserver: ResizeObserver | null = null;
+  let intersectionObserver: IntersectionObserver | null = null;
+  let modalObserver: MutationObserver | null = null;
+  let lastSentVisible: boolean | null = null;
+  let lastSentBoundsKey = '';
+
+  let watchdogInterval: ReturnType<typeof setInterval> | null = null;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let lastObservedPos = 0;
+  let lastProgressAt = Date.now();
+  let reconnectGraceUntil = 0;
+  let hasStartedPlayback = false;
+  let userPaused = false;
+  let retryCount = 0;
+  let candidateUrls: string[] = [];
+  let candidateIndex = 0;
+
   let hlsInstance: { destroy: () => void } | null = null;
   let mpegtsInstance: {
     pause: () => void;
@@ -26,8 +98,118 @@
     destroy: () => void;
   } | null = null;
 
-  export function destroyPlayer() {
-    attachSeq += 1;
+  function formatTime(totalSecs: number): string {
+    if (!Number.isFinite(totalSecs) || totalSecs < 0) return '00:00';
+    const secs = Math.floor(totalSecs);
+    const hrs = Math.floor(secs / 3600);
+    const mins = Math.floor((secs % 3600) / 60);
+    const rem = secs % 60;
+    const pad = (n: number) => String(n).padStart(2, '0');
+    return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(rem)}` : `${pad(mins)}:${pad(rem)}`;
+  }
+
+  function hasOpenModalOverlay(): boolean {
+    if (!viewportEl) return false;
+    const overlays = document.querySelectorAll<HTMLElement>('.fixed.inset-0');
+    for (const el of overlays) {
+      if (el.dataset.mpvPlayerRoot === 'true') continue;
+      if (el.contains(viewportEl)) continue;
+      const style = window.getComputedStyle(el);
+      if (style.display !== 'none' && style.visibility !== 'hidden') {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function getViewportBounds(): { bounds: MpvBounds; visible: boolean } | null {
+    if (!viewportEl) return null;
+    const rect = viewportEl.getBoundingClientRect();
+
+    // Compute visible intersection against the window viewport and clipping/scroll ancestors
+    let visLeft = Math.max(0, rect.left);
+    let visTop = Math.max(0, rect.top);
+    let visRight = Math.min(window.innerWidth, rect.right);
+    let visBottom = Math.min(window.innerHeight, rect.bottom);
+
+    let parent = viewportEl.parentElement;
+    while (parent && parent !== document.documentElement) {
+      const style = window.getComputedStyle(parent);
+      const ov = `${style.overflow} ${style.overflowX} ${style.overflowY}`;
+      if (/(auto|scroll|hidden|clip)/.test(ov)) {
+        const pRect = parent.getBoundingClientRect();
+        visLeft = Math.max(visLeft, pRect.left);
+        visTop = Math.max(visTop, pRect.top);
+        visRight = Math.min(visRight, pRect.right);
+        visBottom = Math.min(visBottom, pRect.bottom);
+      }
+      parent = parent.parentElement;
+    }
+
+    const visibleWidth = visRight - visLeft;
+    const visibleHeight = visBottom - visTop;
+    const inViewport =
+      rect.width >= 8 &&
+      rect.height >= 8 &&
+      visibleWidth >= 8 &&
+      visibleHeight >= 8 &&
+      !hasOpenModalOverlay();
+
+    const dpr = window.devicePixelRatio || 1;
+    return {
+      visible: inViewport,
+      bounds: {
+        x: Math.round(rect.left * dpr),
+        y: Math.round(rect.top * dpr),
+        width: Math.max(1, Math.round(rect.width * dpr)),
+        height: Math.max(1, Math.round(rect.height * dpr)),
+      },
+    };
+  }
+
+  function syncBoundsNow() {
+    if (backendMode !== 'mpv') return;
+    const info = getViewportBounds();
+    if (!info || !info.visible) {
+      if (lastSentVisible !== false) {
+        lastSentVisible = false;
+        void api.mpvSetVisible(false).catch(() => {});
+      }
+      return;
+    }
+
+    const boundsKey = `${info.bounds.x},${info.bounds.y},${info.bounds.width},${info.bounds.height}`;
+    const needsShow = lastSentVisible !== true;
+    const boundsChanged = boundsKey !== lastSentBoundsKey;
+
+    if (boundsChanged || needsShow) {
+      lastSentBoundsKey = boundsKey;
+      void api.mpvSetBounds(info.bounds).catch(() => {});
+    }
+    if (needsShow) {
+      lastSentVisible = true;
+      void api.mpvSetVisible(true).catch(() => {});
+    }
+  }
+
+  function scheduleBoundsSync(immediate = false) {
+    if (backendMode !== 'mpv') return;
+    if (immediate) {
+      if (boundsRaf) {
+        cancelAnimationFrame(boundsRaf);
+        boundsRaf = 0;
+      }
+      syncBoundsNow();
+      return;
+    }
+    if (boundsRaf) cancelAnimationFrame(boundsRaf);
+    boundsRaf = requestAnimationFrame(() => {
+      boundsRaf = 0;
+      syncBoundsNow();
+    });
+  }
+
+  function cleanupWebEngines() {
     if (hlsInstance) {
       try {
         hlsInstance.destroy();
@@ -55,11 +237,259 @@
     }
   }
 
-  async function attachStream(url: string, video: HTMLVideoElement) {
-    destroyPlayer();
-    const mySeq = ++attachSeq;
+  function clearWatchdog() {
+    if (watchdogInterval) {
+      clearInterval(watchdogInterval);
+      watchdogInterval = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    reconnecting = false;
+    reconnectMessage = 'Reconnecting stream...';
+    retryCount = 0;
+    candidateIndex = 0;
+    lastObservedPos = 0;
+    lastProgressAt = Date.now();
+    reconnectGraceUntil = 0;
+    hasStartedPlayback = false;
+    userPaused = false;
+  }
+
+  function startWatchdog() {
+    if (watchdogInterval) {
+      clearInterval(watchdogInterval);
+      watchdogInterval = null;
+    }
+    if (!isLive || !streamUrl) return;
+    lastProgressAt = Date.now();
+    reconnectGraceUntil = Date.now() + RECONNECT_GRACE_MS;
+    watchdogInterval = setInterval(checkStreamHealth, WATCHDOG_TICK_MS);
+  }
+
+  function checkStreamHealth() {
+    if (!isLive || !streamUrl || userPaused || reconnecting || backendMode === 'loading') {
+      if (userPaused) lastProgressAt = Date.now();
+      return;
+    }
+
+    const now = Date.now();
+    if (backendMode === 'mpv') {
+      if (!mpvState) return;
+      // Only user-initiated pause suspends the watchdog; unexpected EOF/idle pause must recover.
+      const pastGrace = now >= reconnectGraceUntil;
+      const unexpectedDrop =
+        pastGrace &&
+        (mpvState.eof_reached || !mpvState.active || (mpvState.paused && !userPaused));
+      const stalled = now - lastProgressAt >= STALL_THRESHOLD_MS;
+      if (unexpectedDrop || stalled) {
+        triggerReconnect();
+      }
+      return;
+    }
+
+    if (backendMode === 'web') {
+      const video = videoEl;
+      if (!video) {
+        if (playerError) triggerReconnect();
+        return;
+      }
+      if (video.paused && !video.ended && userPaused) {
+        lastProgressAt = now;
+        return;
+      }
+      if (!video.seeking && video.readyState >= 3 && video.currentTime > lastObservedPos + 0.05) {
+        hasStartedPlayback = true;
+        lastObservedPos = video.currentTime;
+        lastProgressAt = now;
+        retryCount = 0;
+        return;
+      }
+      const pastGrace = now >= reconnectGraceUntil;
+      const dropped =
+        Boolean(playerError) || (pastGrace && (video.ended || (video.paused && !userPaused)));
+      const stalled = now - lastProgressAt >= STALL_THRESHOLD_MS;
+      if (dropped || stalled) {
+        triggerReconnect();
+      }
+    }
+  }
+
+  function triggerReconnect(immediate = false) {
+    if (!isLive || !streamUrl || userPaused) return;
+    if (reconnecting && !immediate) return;
+
+    if (immediate) {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (retryCount >= MAX_RETRIES && candidateIndex + 1 >= candidateUrls.length) {
+        retryCount = 0;
+        candidateIndex = 0;
+      }
+    }
+
+    if (retryCount < MAX_RETRIES) {
+      retryCount += 1;
+      reconnectMessage =
+        candidateIndex > 0
+          ? `Reconnecting backup stream (${retryCount}/${MAX_RETRIES})...`
+          : `Reconnecting stream (${retryCount}/${MAX_RETRIES})...`;
+    } else if (candidateIndex + 1 < candidateUrls.length) {
+      candidateIndex += 1;
+      retryCount = 1;
+      reconnectMessage = 'Switching to backup stream...';
+    } else {
+      if (watchdogInterval) {
+        clearInterval(watchdogInterval);
+        watchdogInterval = null;
+      }
+      reconnecting = false;
+      playerError = `Live stream disconnected after ${MAX_RETRIES} reconnection attempts. Try External VLC or another channel.`;
+      return;
+    }
+
+    const fallbackUrl = candidateUrls[candidateIndex] ?? streamUrl;
+    const delayMs = immediate ? 150 : (RETRY_DELAYS_MS[retryCount - 1] ?? 12000);
+    reconnecting = true;
+    const mySeq = attachSeq;
+
+    if (reconnectTimer) clearTimeout(reconnectTimer);
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      void performReconnect(fallbackUrl, mySeq);
+    }, delayMs);
+  }
+
+  async function performReconnect(fallbackUrl: string, expectedSeq: number) {
+    if (expectedSeq !== attachSeq || !streamUrl || userPaused) {
+      reconnecting = false;
+      return;
+    }
+    playerError = null;
+    lastObservedPos = 0;
+    lastProgressAt = Date.now();
+    reconnectGraceUntil = Date.now() + RECONNECT_GRACE_MS;
+    hasStartedPlayback = false;
+
+    let targetUrl = fallbackUrl;
+    if (candidateIndex === 0 && onRefreshStreamUrl) {
+      const refreshed = await onRefreshStreamUrl().catch(() => null);
+      if (expectedSeq !== attachSeq || userPaused) {
+        reconnecting = false;
+        return;
+      }
+      if (refreshed?.url) {
+        targetUrl = refreshed.url;
+        const extras = (refreshed.backupUrls ?? []).filter((u) => Boolean(u) && u !== refreshed.url);
+        candidateUrls = [refreshed.url, ...extras];
+      }
+    }
+
+    if (backendMode === 'mpv') {
+      try {
+        const boundsInfo = getViewportBounds();
+        const state = await api.mpvPlay(targetUrl, undefined, boundsInfo?.bounds);
+        if (expectedSeq !== attachSeq) return;
+        mpvState = state;
+        reconnecting = false;
+        lastProgressAt = Date.now();
+        reconnectGraceUntil = Date.now() + RECONNECT_GRACE_MS;
+        scheduleBoundsSync();
+      } catch {
+        if (expectedSeq !== attachSeq) return;
+        reconnecting = false;
+        triggerReconnect();
+      }
+      return;
+    }
+
+    cleanupWebEngines();
+    await attachWebPlayer(targetUrl, expectedSeq);
+    if (expectedSeq === attachSeq) {
+      reconnecting = false;
+      lastProgressAt = Date.now();
+      reconnectGraceUntil = Date.now() + RECONNECT_GRACE_MS;
+    }
+  }
+
+  function handleNetworkOnline() {
+    if (!isLive || !streamUrl || userPaused) return;
+    const needsRecovery =
+      reconnecting ||
+      Boolean(playerError) ||
+      (backendMode === 'mpv' &&
+        (!mpvState || mpvState.eof_reached || !mpvState.active || mpvState.paused)) ||
+      (backendMode === 'web' && (!videoEl || videoEl.ended || videoEl.paused));
+
+    if (!needsRecovery) return;
+    playerError = null;
+    startWatchdog();
+    triggerReconnect(true);
+  }
+
+  function flushProgress(force = false) {
+    if (!onProgress) return;
+    const pos = Math.floor(latestKnownPos);
+    const dur = Math.floor(latestKnownDur);
+    if (pos <= 0) return;
+    const now = Date.now();
+    if (!force && now - lastProgressSent < 5000) return;
+    lastProgressSent = now;
+    onProgress(pos, dur);
+  }
+
+  export function destroyPlayer() {
+    flushProgress(true);
+    attachSeq += 1;
+    clearWatchdog();
+    if (boundsRaf) {
+      cancelAnimationFrame(boundsRaf);
+      boundsRaf = 0;
+    }
+    cleanupWebEngines();
+    if (backendMode === 'mpv') {
+      void api.mpvStop().catch(() => {});
+    }
+    if (isFullscreen) {
+      isFullscreen = false;
+      void getCurrentWindow().setFullscreen(false).catch(() => {});
+    }
+    latestKnownPos = 0;
+    latestKnownDur = 0;
+    lastSentVisible = null;
+    lastSentBoundsKey = '';
+    mpvState = null;
+    playerError = null;
+  }
+
+  async function attachWebPlayer(url: string, mySeq: number) {
+    backendMode = 'web';
+    await tick();
+    const video = videoEl;
+    if (!video || mySeq !== attachSeq) return;
+
     activeVideoEl = video;
     playerError = null;
+
+    const resumeTarget =
+      typeof startSecs === 'number' && Number.isFinite(startSecs) && startSecs > 5 ? startSecs : 0;
+    if (resumeTarget > 0) {
+      video.addEventListener(
+        'loadedmetadata',
+        () => {
+          if (mySeq !== attachSeq) return;
+          if (!Number.isFinite(video.duration) || resumeTarget < video.duration - 2) {
+            try {
+              video.currentTime = resumeTarget;
+            } catch {}
+          }
+        },
+        { once: true }
+      );
+    }
 
     const isHls = url.includes('.m3u8');
     const isDirectFile = url.includes('.mp4') || url.includes('.mkv');
@@ -131,18 +561,247 @@
     }
   }
 
-  $effect(() => {
-    const url = streamUrl;
-    const video = videoEl;
-    if (url && video) {
-      attachStream(url, video);
+  async function startPlayback(url: string) {
+    cleanupWebEngines();
+    clearWatchdog();
+    const mySeq = ++attachSeq;
+    candidateUrls = [url, ...backupUrls.filter((u) => Boolean(u) && u !== url)];
+    candidateIndex = 0;
+    playerError = null;
+    mpvFallbackNotice = null;
+    backendMode = 'loading';
+
+    await tick();
+    if (mySeq !== attachSeq) return;
+
+    const boundsInfo = getViewportBounds();
+    try {
+      const state = await api.mpvPlay(url, startSecs, boundsInfo?.bounds);
+      if (mySeq !== attachSeq) {
+        void api.mpvStop().catch(() => {});
+        return;
+      }
+      backendMode = 'mpv';
+      mpvState = state;
+      volumeLevel = Math.round(state.volume ?? 100);
+      lastSentVisible = null;
+      lastSentBoundsKey = '';
+      scheduleBoundsSync(true);
+      startWatchdog();
+    } catch (err) {
+      if (mySeq !== attachSeq) return;
+      mpvFallbackNotice = String(err);
+      await attachWebPlayer(url, mySeq);
+      if (mySeq === attachSeq) {
+        startWatchdog();
+      }
     }
+  }
+
+  async function handleTogglePause() {
+    try {
+      const paused = await api.mpvPauseToggle();
+      userPaused = paused;
+      lastProgressAt = Date.now();
+      if (paused) {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+          reconnecting = false;
+        }
+        flushProgress(true);
+      }
+      if (mpvState) {
+        mpvState = { ...mpvState, paused };
+      }
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function handleSeekCommit(seconds: number) {
+    seekDragging = false;
+    try {
+      await api.mpvSeek(seconds, false);
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function handleRelativeSeek(deltaSecs: number) {
+    try {
+      await api.mpvSeek(deltaSecs, true);
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function handleVolumeChange(level: number) {
+    volumeLevel = level;
+    if (level > 0) lastNonZeroVolume = level;
+    try {
+      await api.mpvSetVolume(level);
+    } catch {}
+  }
+
+  async function handleToggleMute() {
+    if (volumeLevel > 0) {
+      lastNonZeroVolume = volumeLevel;
+      await handleVolumeChange(0);
+    } else {
+      await handleVolumeChange(lastNonZeroVolume > 0 ? lastNonZeroVolume : 100);
+    }
+  }
+
+  async function handleAudioTrackChange(e: Event) {
+    const id = Number((e.currentTarget as HTMLSelectElement).value);
+    try {
+      await api.mpvSetAudioTrack(id);
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function handleSubtitleTrackChange(e: Event) {
+    const id = Number((e.currentTarget as HTMLSelectElement).value);
+    try {
+      await api.mpvSetSubtitleTrack(id);
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function handleLoadSubtitleFile() {
+    try {
+      const selected = await openFileDialog({
+        multiple: false,
+        title: 'Load Subtitle File',
+        filters: [
+          {
+            name: 'Subtitles',
+            extensions: ['srt', 'vtt', 'ass', 'ssa', 'sub'],
+          },
+        ],
+      });
+      if (typeof selected === 'string' && selected.trim()) {
+        const next = await api.mpvLoadSubtitle(selected);
+        mpvState = next;
+      }
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function toggleFullscreen() {
+    const next = !isFullscreen;
+    isFullscreen = next;
+    try {
+      await getCurrentWindow().setFullscreen(next);
+    } catch {}
+    await tick();
+    scheduleBoundsSync();
+  }
+
+  function handleWindowKeydown(e: KeyboardEvent) {
+    if (e.key === 'Escape' && isFullscreen) {
+      void toggleFullscreen();
+    }
+  }
+
+  onMount(() => {
+    void listen<MpvPlaybackState>('mpv://state', (event) => {
+      if (backendMode !== 'mpv') return;
+      const s = event.payload;
+      mpvState = s;
+      if (!seekDragging) {
+        seekPreviewSecs = s.position_secs;
+      }
+      volumeLevel = Math.round(s.volume ?? volumeLevel);
+
+      if (userPaused) {
+        lastProgressAt = Date.now();
+      } else if (s.active && !s.buffering && !s.eof_reached && !s.paused && s.position_secs > lastObservedPos + 0.05) {
+        hasStartedPlayback = true;
+        lastObservedPos = s.position_secs;
+        lastProgressAt = Date.now();
+        if (!reconnecting) {
+          retryCount = 0;
+        }
+      }
+
+      if (s.active && s.position_secs > 0) {
+        latestKnownPos = s.position_secs;
+        latestKnownDur = s.duration_secs || 0;
+        flushProgress(false);
+      }
+    }).then((fn) => {
+      unlistenMpv = fn;
+    });
+
+    const onScrollOrResize = () => scheduleBoundsSync();
+    window.addEventListener('resize', onScrollOrResize);
+    document.addEventListener('scroll', onScrollOrResize, true);
+    window.addEventListener('keydown', handleWindowKeydown);
+    window.addEventListener('online', handleNetworkOnline);
+
+    modalObserver = new MutationObserver(() => {
+      scheduleBoundsSync(true);
+    });
+    modalObserver.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['class', 'style', 'hidden'],
+    });
+
     return () => {
-      destroyPlayer();
+      window.removeEventListener('resize', onScrollOrResize);
+      document.removeEventListener('scroll', onScrollOrResize, true);
     };
   });
 
+  $effect(() => {
+    const el = viewportEl;
+    if (!el) return;
+    resizeObserver?.disconnect();
+    resizeObserver = new ResizeObserver(() => {
+      scheduleBoundsSync();
+    });
+    resizeObserver.observe(el);
+
+    intersectionObserver?.disconnect();
+    intersectionObserver = new IntersectionObserver(
+      () => {
+        scheduleBoundsSync(true);
+      },
+      { threshold: [0, 0.01, 0.5, 1] }
+    );
+    intersectionObserver.observe(el);
+
+    return () => {
+      resizeObserver?.disconnect();
+      resizeObserver = null;
+      intersectionObserver?.disconnect();
+      intersectionObserver = null;
+    };
+  });
+
+  $effect(() => {
+    const url = streamUrl;
+    if (url) {
+      void startPlayback(url);
+    } else {
+      destroyPlayer();
+    }
+  });
+
   onDestroy(() => {
+    unlistenMpv?.();
+    resizeObserver?.disconnect();
+    intersectionObserver?.disconnect();
+    modalObserver?.disconnect();
+    window.removeEventListener('keydown', handleWindowKeydown);
+    window.removeEventListener('online', handleNetworkOnline);
     destroyPlayer();
   });
 
@@ -155,25 +814,76 @@
     destroyPlayer();
     onOpenInVlc();
   }
+
+  const displayedPos = $derived(seekDragging ? seekPreviewSecs : (mpvState?.position_secs ?? 0));
+  const durationSecs = $derived(mpvState?.duration_secs ?? 0);
 </script>
 
 {#if streamUrl}
-  <div class="overflow-hidden rounded-xl border border-surface-700 bg-black" style="transform: translateZ(0);">
+  <div
+    data-mpv-player-root="true"
+    class={isFullscreen
+      ? 'fixed inset-0 z-50 flex flex-col overflow-hidden bg-transparent'
+      : `flex shrink-0 flex-col overflow-hidden rounded-xl border border-surface-700 ${
+          backendMode === 'mpv' ? 'bg-transparent' : 'bg-black'
+        }`}
+  >
+    <!-- Header Bar (always above native surface) -->
     <div
-      class="flex items-center justify-between border-b border-surface-800 bg-surface-900 px-3 py-2"
+      class="relative z-10 flex shrink-0 items-center justify-between border-b border-surface-800 bg-surface-900 px-3 py-2"
     >
       <div class="flex min-w-0 items-center gap-2">
         <Volume2 class="h-4 w-4 shrink-0 text-accent-400" />
         <span class="truncate text-xs font-semibold text-white">{title}</span>
+        {#if backendMode === 'mpv'}
+          <span
+            class="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-emerald-300"
+            title={mpvState?.hwdec_current ? `Hardware decode: ${mpvState.hwdec_current}` : 'Embedded MPV'}
+          >
+            MPV{mpvState?.hwdec_current ? ` · ${mpvState.hwdec_current}` : ''}
+          </span>
+        {:else if backendMode === 'web' && mpvFallbackNotice}
+          <span
+            class="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+            title={mpvFallbackNotice}
+          >
+            Web Fallback
+          </span>
+        {/if}
       </div>
+
       <div class="flex shrink-0 items-center gap-1.5">
+        {#if reconnecting}
+          <span
+            class="flex shrink-0 items-center gap-1.5 rounded-full border border-amber-500/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-200"
+          >
+            <Loader2 class="h-3 w-3 animate-spin" />
+            <span>{reconnectMessage}</span>
+          </span>
+        {/if}
+        {#if backendMode === 'mpv'}
+          <button
+            type="button"
+            onclick={toggleFullscreen}
+            title={isFullscreen ? 'Exit Fullscreen (Esc)' : 'Fullscreen'}
+            class="rounded-lg p-1 text-slate-300 hover:bg-surface-800 hover:text-white"
+          >
+            {#if isFullscreen}
+              <Minimize2 class="h-3.5 w-3.5" />
+            {:else}
+              <Maximize2 class="h-3.5 w-3.5" />
+            {/if}
+          </button>
+        {/if}
         <button
+          type="button"
           onclick={handleSwitchVlc}
           class="flex items-center gap-1 rounded-lg bg-accent-500/20 px-2.5 py-1 text-[11px] font-semibold text-accent-300 hover:bg-accent-500 hover:text-white"
         >
           <ExternalLink class="h-3 w-3" /> VLC
         </button>
         <button
+          type="button"
           onclick={handleStop}
           title="Stop & Release Buffer"
           class="rounded-lg p-1 text-slate-400 hover:bg-surface-800 hover:text-white"
@@ -183,26 +893,60 @@
       </div>
     </div>
 
-    <div class="relative aspect-video w-full bg-black" style="transform: translateZ(0);">
-      <!-- svelte-ignore a11y_media_has_caption -->
-      <video
-        bind:this={videoEl}
-        controls
-        playsinline
-        ontimeupdate={() => {
-          if (!onProgress || !videoEl) return;
-          const now = Date.now();
-          if (now - lastProgressSent < 5000) return;
-          const dur = Number.isFinite(videoEl.duration) ? Math.floor(videoEl.duration) : 0;
-          const pos = Math.floor(videoEl.currentTime || 0);
-          if (pos > 0) {
-            lastProgressSent = now;
-            onProgress(pos, dur);
-          }
-        }}
-        class="h-full w-full object-contain"
-        style="transform: translateZ(0);"
-      ></video>
+    <!-- Video Viewport: transparent when libmpv is active -->
+    <div
+      bind:this={viewportEl}
+      class="relative w-full {isFullscreen ? 'flex-1 min-h-0' : 'shrink-0 aspect-video'} {backendMode === 'mpv'
+        ? 'bg-transparent'
+        : 'bg-black'}"
+    >
+      {#if backendMode === 'web'}
+        <!-- svelte-ignore a11y_media_has_caption -->
+        <video
+          bind:this={videoEl}
+          controls
+          playsinline
+          onpause={() => {
+            if (videoEl && !videoEl.ended) {
+              userPaused = true;
+              lastProgressAt = Date.now();
+              latestKnownPos = videoEl.currentTime || latestKnownPos;
+              latestKnownDur = Number.isFinite(videoEl.duration)
+                ? videoEl.duration
+                : latestKnownDur;
+              flushProgress(true);
+            }
+          }}
+          onplay={() => {
+            userPaused = false;
+            lastProgressAt = Date.now();
+          }}
+          ontimeupdate={() => {
+            if (!videoEl) return;
+            if (!videoEl.paused && videoEl.currentTime > lastObservedPos + 0.05) {
+              hasStartedPlayback = true;
+              lastObservedPos = videoEl.currentTime;
+              lastProgressAt = Date.now();
+              if (!reconnecting) retryCount = 0;
+            }
+            if (videoEl.currentTime > 0) {
+              latestKnownPos = videoEl.currentTime;
+              latestKnownDur = Number.isFinite(videoEl.duration) ? videoEl.duration : 0;
+              flushProgress(false);
+            }
+          }}
+          class="h-full w-full object-contain"
+        ></video>
+      {/if}
+
+      {#if reconnecting && backendMode === 'web'}
+        <div
+          class="pointer-events-none absolute right-3 top-3 flex items-center gap-1.5 rounded-full border border-amber-500/40 bg-surface-950/90 px-3 py-1 text-xs font-medium text-amber-200 shadow-lg"
+        >
+          <Loader2 class="h-3.5 w-3.5 animate-spin" />
+          <span>{reconnectMessage}</span>
+        </div>
+      {/if}
 
       {#if playerError}
         <div
@@ -211,6 +955,7 @@
           <AlertTriangle class="h-6 w-6 text-amber-400" />
           <p class="max-w-xs text-xs text-slate-300">{playerError}</p>
           <button
+            type="button"
             onclick={handleSwitchVlc}
             class="mt-1 flex items-center gap-1.5 rounded-lg bg-accent-500 px-3 py-1.5 text-xs font-semibold text-white hover:bg-accent-400"
           >
@@ -219,5 +964,145 @@
         </div>
       {/if}
     </div>
+
+    <!-- Native libmpv Control Bar (docked outside the native HWND rect) -->
+    {#if backendMode === 'mpv'}
+      <div
+        class="relative z-10 flex shrink-0 flex-col gap-2 border-t border-surface-800 bg-surface-900 px-3 py-2 text-xs text-slate-200"
+      >
+        <!-- Row 1: Dedicated Full-Width Progress / Seek Bar -->
+        <div class="flex w-full items-center gap-2.5">
+          <span
+            class="min-w-[3.25rem] shrink-0 text-right font-mono text-[11px] tabular-nums whitespace-nowrap text-slate-400"
+          >
+            {formatTime(displayedPos)}
+          </span>
+          <input
+            type="range"
+            min={0}
+            max={durationSecs > 0 ? Math.floor(durationSecs) : 0}
+            step={1}
+            disabled={durationSecs <= 0}
+            value={Math.floor(displayedPos)}
+            oninput={(e) => {
+              seekDragging = true;
+              seekPreviewSecs = Number((e.currentTarget as HTMLInputElement).value);
+            }}
+            onchange={(e) => handleSeekCommit(Number((e.currentTarget as HTMLInputElement).value))}
+            class="h-1.5 min-w-0 flex-1 cursor-pointer accent-accent-500 disabled:cursor-not-allowed disabled:opacity-40"
+          />
+          <span
+            class="min-w-[3.25rem] shrink-0 font-mono text-[11px] tabular-nums whitespace-nowrap text-slate-400"
+          >
+            {durationSecs > 0 ? formatTime(durationSecs) : isLive ? 'LIVE' : '--:--'}
+          </span>
+        </div>
+
+        <!-- Row 2: Playback Actions, Volume, and Track Controls -->
+        <div class="flex w-full flex-wrap items-center justify-between gap-2">
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              type="button"
+              onclick={handleTogglePause}
+              title={mpvState?.paused ? 'Play' : 'Pause'}
+              class="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-accent-500 text-white hover:bg-accent-400"
+            >
+              {#if mpvState?.paused}
+                <Play class="h-3.5 w-3.5" />
+              {:else}
+                <Pause class="h-3.5 w-3.5" />
+              {/if}
+            </button>
+
+            {#if durationSecs > 0}
+              <button
+                type="button"
+                onclick={() => handleRelativeSeek(-10)}
+                title="Seek -10s"
+                class="rounded-md p-1 text-slate-300 hover:bg-surface-800 hover:text-white"
+              >
+                <RotateCcw class="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onclick={() => handleRelativeSeek(10)}
+                title="Seek +10s"
+                class="rounded-md p-1 text-slate-300 hover:bg-surface-800 hover:text-white"
+              >
+                <RotateCw class="h-3.5 w-3.5" />
+              </button>
+            {/if}
+
+            <!-- Fixed-width Volume Control -->
+            <div class="ml-1 flex shrink-0 items-center gap-1.5">
+              <button
+                type="button"
+                onclick={handleToggleMute}
+                title={volumeLevel === 0 ? 'Unmute' : 'Mute'}
+                class="shrink-0 rounded-md p-1 text-slate-300 hover:bg-surface-800 hover:text-white"
+              >
+                {#if volumeLevel === 0}
+                  <VolumeX class="h-3.5 w-3.5 text-rose-400" />
+                {:else}
+                  <Volume2 class="h-3.5 w-3.5" />
+                {/if}
+              </button>
+              <input
+                type="range"
+                min={0}
+                max={100}
+                step={1}
+                value={volumeLevel}
+                oninput={(e) => handleVolumeChange(Number((e.currentTarget as HTMLInputElement).value))}
+                class="h-1.5 w-24 shrink-0 cursor-pointer accent-accent-500"
+                title={`Volume: ${volumeLevel}%`}
+              />
+            </div>
+          </div>
+
+          <!-- Audio & Subtitle Track Controls -->
+          <div class="ml-auto flex flex-wrap items-center gap-1.5">
+            {#if (mpvState?.audio_tracks?.length ?? 0) > 0}
+              <select
+                aria-label="Audio track"
+                value={mpvState?.audio_track_id ?? ''}
+                onchange={handleAudioTrackChange}
+                class="max-w-36 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] text-slate-200 focus:border-accent-500 focus:outline-none"
+              >
+                {#each mpvState?.audio_tracks ?? [] as tr}
+                  <option value={tr.id}>
+                    Audio: {tr.title ?? tr.lang ?? `Track ${tr.id}`}{tr.codec ? ` (${tr.codec})` : ''}
+                  </option>
+                {/each}
+              </select>
+            {/if}
+
+            <select
+              aria-label="Subtitle track"
+              value={mpvState?.subtitle_track_id ?? 0}
+              onchange={handleSubtitleTrackChange}
+              class="max-w-32 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] text-slate-200 focus:border-accent-500 focus:outline-none"
+            >
+              <option value={0}>Sub: Off</option>
+              {#each mpvState?.subtitle_tracks ?? [] as sub}
+                <option value={sub.id}>
+                  {sub.title ?? sub.lang ?? `Sub ${sub.id}`}{sub.external ? ' (Ext)' : ''}
+                </option>
+              {/each}
+            </select>
+
+            <button
+              type="button"
+              onclick={handleLoadSubtitleFile}
+              title="Load external .srt / .vtt subtitle"
+              class="flex shrink-0 items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50 hover:text-white"
+            >
+              <Captions class="h-3.5 w-3.5 text-accent-400" />
+              <span>.SRT</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    {/if}
   </div>
 {/if}

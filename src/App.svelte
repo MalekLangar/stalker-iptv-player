@@ -2,7 +2,7 @@
   import { onMount } from 'svelte';
   import { Server, Loader2, Activity, Disc, Download } from 'lucide-svelte';
   import { check, type Update } from '@tauri-apps/plugin-updater';
-  import { api, normalizeConnectionError } from './lib/api';
+  import { api, formatDaysRemaining, formatExpiryDisplay, normalizeConnectionError } from './lib/api';
   import type {
     ActiveTab,
     AppSettings,
@@ -26,7 +26,8 @@
     portals: [],
     active_portal_id: null,
     settings: {
-      default_to_vlc: true,
+      default_to_vlc: false,
+      default_player: 'built-in',
       vlc_custom_path: null,
       auto_refresh_epg_secs: 300,
       proxy_vlc_streams: true,
@@ -52,16 +53,6 @@
   let activePortal = $derived(
     store.portals.find((p) => p.id === store.active_portal_id) ?? null
   );
-
-  function headerDaysRemaining(expiresAt: string | null | undefined): string | null {
-    if (!expiresAt) return null;
-    if (expiresAt.toLowerCase().includes('unlimited')) return 'Unlimited';
-    const ts = Date.parse(expiresAt.replace(' UTC', 'Z'));
-    if (Number.isNaN(ts)) return null;
-    const diffDays = Math.ceil((ts - Date.now()) / (1000 * 60 * 60 * 24));
-    if (diffDays < 0) return 'Expired';
-    return `${diffDays}d left`;
-  }
 
   function notify(message: string, isError = false) {
     toast = { message, isError };
@@ -195,7 +186,8 @@
         </button>
 
         {#if activePortal}
-          {@const rem = headerDaysRemaining(activePortal.account_info?.expires_at)}
+          {@const expDate = formatExpiryDisplay(activePortal.account_info?.expires_at)}
+          {@const rem = formatDaysRemaining(activePortal.account_info?.expires_at)}
           <button
             onclick={() => (healthDrawerOpen = true)}
             class="flex items-center gap-1.5 rounded-full border border-surface-700 bg-surface-850 px-3 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50 hover:text-white"
@@ -205,9 +197,7 @@
             ></span>
             <Activity class="h-3 w-3 text-accent-400" />
             <span>{isConnected ? (activePortal.account_info?.status_label ?? 'Active') : 'Disconnected'}</span>
-            {#if rem}
-              <span class="text-slate-400">· {rem}</span>
-            {/if}
+            <span class="text-slate-400">· Exp: {expDate}{rem ? ` (${rem})` : ''}</span>
           </button>
         {/if}
       </div>

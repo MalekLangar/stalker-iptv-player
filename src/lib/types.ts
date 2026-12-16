@@ -46,8 +46,11 @@ export interface PortalProfile {
   account_info: AccountStatus | null;
 }
 
+export type DefaultPlayer = 'built-in' | 'vlc' | 'mpv';
+
 export interface AppSettings {
   default_to_vlc: boolean;
+  default_player?: DefaultPlayer | null;
   vlc_custom_path: string | null;
   auto_refresh_epg_secs: number;
   proxy_vlc_streams: boolean;
@@ -100,8 +103,12 @@ export interface WatchProgressEntry {
   item_id: string;
   media_type: 'vod' | 'episode';
   series_id?: string | null;
+  season_id?: string | null;
   season_num?: number | null;
   episode_num?: number | null;
+  is_episode?: boolean | null;
+  uses_inline_series?: boolean | null;
+  episode_media_type?: string | null;
   title: string;
   poster?: string | null;
   cmd: string;
@@ -220,6 +227,7 @@ export interface PlaybackResolution {
   title: string;
   launched_vlc: boolean;
   vlc_error: string | null;
+  resume_position_secs?: number | null;
 }
 
 export interface VlcStatus {
@@ -244,3 +252,40 @@ export interface PortalDiagnosticsReport {
 }
 
 export type ActiveTab = 'live' | 'vod' | 'series' | 'favorites' | 'settings';
+
+export interface MpvBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface MpvTrack {
+  id: number;
+  track_type: 'audio' | 'sub' | string;
+  title: string | null;
+  lang: string | null;
+  codec: string | null;
+  selected: boolean;
+  is_default: boolean;
+  external: boolean;
+}
+
+export interface MpvPlaybackState {
+  available: boolean;
+  active: boolean;
+  paused: boolean;
+  buffering: boolean;
+  eof_reached: boolean;
+  position_secs: number;
+  duration_secs: number;
+  volume: number;
+  audio_track_id: number | null;
+  subtitle_track_id: number | null;
+  audio_tracks: MpvTrack[];
+  subtitle_tracks: MpvTrack[];
+  video_width: number | null;
+  video_height: number | null;
+  hwdec_current: string | null;
+  error: string | null;
+}

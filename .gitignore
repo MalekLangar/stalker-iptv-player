@@ -1,4 +1,4 @@
-﻿# Dependencies & Frontend Build
+# Dependencies & Frontend Build
 node_modules/
 dist/
 .svelte-kit/
@@ -23,3 +23,10 @@ src-tauri/target/
 .DS_Store
 Thumbs.db
 .idea/
+
+# Development certificate
+devcert.pfx
+
+# Local native libmpv binary
+src-tauri/libmpv-2.dll
+*.dll

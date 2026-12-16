@@ -89,6 +89,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub default_to_vlc: bool,
+    #[serde(default)]
+    pub default_player: Option<String>, // "built-in" | "vlc" | "mpv"
     pub vlc_custom_path: Option<String>,
     pub auto_refresh_epg_secs: u64,
     #[serde(default = "default_true")]
@@ -97,10 +99,28 @@ pub struct AppSettings {
     pub recordings_dir: Option<String>,
 }
 
+impl AppSettings {
+    pub fn resolved_default_player(&self) -> &'static str {
+        match self.default_player.as_deref().map(str::trim) {
+            Some("vlc") => "vlc",
+            Some("mpv") => "mpv",
+            Some("built-in") => "built-in",
+            _ => {
+                if self.default_to_vlc {
+                    "vlc"
+                } else {
+                    "built-in"
+                }
+            }
+        }
+    }
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            default_to_vlc: true,
+            default_to_vlc: false,
+            default_player: Some("built-in".to_string()),
             vlc_custom_path: None,
             auto_refresh_epg_secs: 300,
             proxy_vlc_streams: true,
@@ -166,9 +186,17 @@ pub struct WatchProgressEntry {
     #[serde(default)]
     pub series_id: Option<String>,
     #[serde(default)]
+    pub season_id: Option<String>,
+    #[serde(default)]
     pub season_num: Option<u32>,
     #[serde(default)]
     pub episode_num: Option<u32>,
+    #[serde(default)]
+    pub is_episode: Option<bool>,
+    #[serde(default)]
+    pub uses_inline_series: Option<bool>,
+    #[serde(default)]
+    pub episode_media_type: Option<String>,
     pub title: String,
     #[serde(default)]
     pub poster: Option<String>,
@@ -331,6 +359,8 @@ pub struct PlaybackResolution {
     pub title: String,
     pub launched_vlc: bool,
     pub vlc_error: Option<String>,
+    #[serde(default)]
+    pub resume_position_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
