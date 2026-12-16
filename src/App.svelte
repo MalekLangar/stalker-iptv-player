@@ -86,6 +86,7 @@
     }
 
     // Non-blocking startup update check (silently ignore offline/network errors)
+    if (import.meta.env.VITE_STORE_BUILD === 'true') return;
     check()
       .then((upd) => {
         if (upd) {
@@ -315,10 +316,12 @@
     onNotify={notify}
   />
 
-  <UpdateModal
-    open={updateModalOpen}
-    update={availableUpdate}
-    onClose={() => (updateModalOpen = false)}
-    onNotify={notify}
-  />
+  {#if import.meta.env.VITE_STORE_BUILD !== 'true'}
+    <UpdateModal
+      open={updateModalOpen}
+      update={availableUpdate}
+      onClose={() => (updateModalOpen = false)}
+      onNotify={notify}
+    />
+  {/if}
 </div>

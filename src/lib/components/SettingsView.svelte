@@ -49,6 +49,7 @@
   });
 
   async function checkForUpdates() {
+    if (import.meta.env.VITE_STORE_BUILD === 'true') return;
     checkingUpdates = true;
     try {
       const upd = await check();
@@ -289,15 +290,17 @@
             </p>
           </div>
         </div>
-        <button
-          type="button"
-          onclick={checkForUpdates}
-          disabled={checkingUpdates}
-          class="flex items-center gap-1.5 rounded-xl border border-surface-700 bg-surface-850 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:text-white disabled:opacity-50"
-        >
-          <RefreshCw class="h-3.5 w-3.5 {checkingUpdates ? 'animate-spin' : ''}" />
-          {checkingUpdates ? 'Checking...' : 'Check for Updates'}
-        </button>
+        {#if import.meta.env.VITE_STORE_BUILD !== 'true'}
+          <button
+            type="button"
+            onclick={checkForUpdates}
+            disabled={checkingUpdates}
+            class="flex items-center gap-1.5 rounded-xl border border-surface-700 bg-surface-850 px-3.5 py-2 text-xs font-semibold text-slate-200 hover:text-white disabled:opacity-50"
+          >
+            <RefreshCw class="h-3.5 w-3.5 {checkingUpdates ? 'animate-spin' : ''}" />
+            {checkingUpdates ? 'Checking...' : 'Check for Updates'}
+          </button>
+        {/if}
       </div>
     </section>
   </div>
