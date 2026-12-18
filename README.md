@@ -16,27 +16,29 @@
 
 ## Overview
 
-**Stalker Pulse** is a lightweight desktop IPTV player designed for speed, reliability, and power-user control. Powered by a local Rust stream relay and a reactive Svelte 5 interface, it seamlessly connects to **Stalker / Ministra portals**, **Xtream Codes APIs**, and **M3U / M3U8 playlists** with support for both built-in playback and hardware-accelerated external players like **VLC** and **mpv**.
+**Stalker Pulse** is a lightweight desktop IPTV player designed for speed, stream resilience, and power-user control. Powered by a local Rust stream relay, an embedded hardware-accelerated `libmpv` playback engine, and a reactive Svelte 5 interface, it seamlessly connects to **Stalker / Ministra portals**, **Xtream Codes APIs**, and **M3U / M3U8 playlists**—with offline VOD/Series downloads and one-click external **VLC** or **mpv** support.
 
 ---
 
 ## Features
 
 ### Multi-Source & Content Browsing
-* **Multi-Provider Support:** Add, manage, and switch effortlessly between **Stalker / Ministra** portals (MAC authentication), **Xtream Codes API** accounts, and remote or local **M3U / M3U8** playlists.
-* **Live TV, VOD & Series:** Browse categorized live channels, movies, and multi-season TV series with instant search and filtering.
-* **EPG, Time-Shift & Catch-Up:** View live Electronic Program Guide schedules, adjust EPG time offsets (`-1h` to `+1h`), and replay previously aired programs directly from the guide on supported Stalker and Xtream channels.
+- **Multi-Provider Support:** Add, manage, and switch effortlessly between **Stalker / Ministra** portals (MAC authentication), **Xtream Codes API** accounts, and remote or local **M3U / M3U8** playlists.
+- **Live TV, VOD & Series:** Browse categorized live channels, movies, and multi-season TV series with instant search and filtering.
+- **EPG, Time-Shift & Catch-Up:** View live Electronic Program Guide schedules, adjust per-portal EPG time offsets (`-12h` to `+12h`), and replay previously aired programs directly from the guide on supported Stalker and Xtream channels.
 
-### Playback, DVR & Progress Tracking
-* **Local Rust Stream Relay:** Proxies streams locally over `127.0.0.1` to inject required portal authentication headers, cookies, and tokens transparently.
-* **Built-In & External Player Support:** Watch streams inside the built-in player or launch them with one click in **VLC** or **mpv** for hardware-accelerated decoding.
-* **One-Click DVR Recording:** Record live TV broadcasts directly to `.ts` files through the Rust relay with a live duration timer, real-time file size counter, and a built-in **Recordings Manager**.
-* **Continue Watching & Episode Tracking:** Automatically track playback progress on VOD movies and Series episodes, display watched badges, and jump straight to the next episode.
+### Native Playback, Resilience & Offline Downloads
+- **Embedded `libmpv` Engine:** Hardware-accelerated video decoding (`D3D11VA`) rendered natively inside the main window with overlay transport controls, audio/subtitle track switching, external `.srt` subtitle loading, and automatic fallback to HTML5 or external **VLC** / **mpv**.
+- **Stream Watchdog & Auto-Failover:** Automatic stream socket reconnection with exponential backoff, instant recovery when network connectivity returns, and a non-intrusive reconnecting overlay.
+- **Offline VOD & Whole-Season Download Manager:** Download movies and full TV seasons for offline playback with a strict 1-at-a-time sequential queue (`Semaphore(1)`) that pauses automatically during active playback to protect single-connection IPTV accounts. Includes just-in-time Stalker token resolution, `.part` file `Range` resume, and batch **Pause All**, **Resume All**, and **Cancel Remaining** controls.
+- **Local Rust Stream Relay:** Proxies streams locally over `127.0.0.1` to inject required portal authentication headers, MAC cookies, and tokens transparently.
+- **One-Click DVR Recording:** Record live TV broadcasts directly to `.ts` files through the Rust relay with a live duration timer, real-time file size counter, and a built-in **Recordings & Downloads Manager**.
+- **Continue Watching & Episode Tracking:** Automatically track playback progress on VOD movies and Series episodes, display watched badges, and resume directly from your saved timestamp.
 
 ### Organization, Diagnostics & Updates
-* **Favorites, Category Manager & Parental PIN:** Pin favorite channels, movies, and shows; hide or reorder cluttered categories; and lock restricted categories behind a 4-digit PIN.
-* **Portal Health & Account Drawer:** Inspect subscription expiration dates, active/max connection limits, and run a one-click connection and player diagnostic check.
-* **In-App Auto-Updater:** Check for, download, and install cryptographically signed updates directly inside the application.
+- **Favorites, Category Manager & Parental PIN:** Pin favorite channels, movies, and shows; hide or reorder cluttered categories; and lock restricted categories behind a 4-digit PIN.
+- **Portal Health & Account Drawer:** Inspect real subscription expiration dates, active/max connection limits, and run a one-click connection and player diagnostic check.
+- **In-App Auto-Updater:** Check for, download, and install cryptographically signed updates directly inside the application.
 
 ---
 
@@ -44,45 +46,33 @@
 
 ### 1. Download Stalker Pulse
 1. Go to the [Latest Release](https://github.com/MalekLangar/stalker-iptv-player/releases/latest) page.
-2. Download the Windows installer (`StalkerPulse_1.1.0_x64_en-US.msi`).
-3. Run the `.msi` installer to install Stalker Pulse.
+2. Download the Windows installer (`StalkerPulse.IPTV_1.2.0_x64-setup.exe` or `.msi`) under **Assets**.
+3. Run the installer to install Stalker Pulse.
 
 > **Windows SmartScreen Notice:** Because this release is not signed with a commercial EV code-signing certificate, Windows SmartScreen may display an *"Unknown publisher"* prompt. Click **More info → Run anyway** to proceed.
 
-### 2. Install an External Media Player *(Optional)*
-Stalker Pulse includes a built-in player and also supports external desktop players for broader codec and hardware decoding support:
-* [VLC Media Player](https://www.videolan.org/) *(Recommended)*
-* [mpv](https://mpv.io/)
+### 2. External Media Players *(Optional)*
+Stalker Pulse includes a built-in hardware-accelerated `libmpv` player out of the box, and also supports launching streams in external desktop players if preferred:
+- [VLC Media Player](https://www.videolan.org/)
+- [mpv](https://mpv.io/)
 
 ---
 
 ## Architecture
 
-```text
-┌─────────────────────┐      Tauri IPC       ┌───────────────────────────────┐
-│   Svelte 5 Frontend │ ◄──────────────────► │        Rust Core Backend      │
-│  (UI, EPG, State)   │                      │  • Stalker / Xtream / M3U API │
-└─────────────────────┘                      │  • Local HTTP Relay (127.0.0.1)│
-                                             │  • DVR .ts Stream Writer      │
-                                             └──────────────┬────────────────┘
-                                                            │ Local Stream URL
-                                                            ▼
-                                             ┌───────────────────────────────┐
-                                             │  Built-in Player / VLC / mpv  │
-                                             └───────────────────────────────┘
-```
-
-* **Frontend (`src/`):** Svelte 5 + TypeScript for responsive navigation, EPG rendering, category management, and watch history.
-* **Backend (`src-tauri/`):** Rust + Tauri v2 handling portal handshakes, token renewal, local stream proxying, DVR file writing, and native OS integration.
+- **Frontend (`src/`):** Svelte 5 + TypeScript handling responsive navigation, EPG rendering, category management, download queues, and watch history.
+- **Core Backend (`src-tauri/`):** Rust + Tauri v2 managing portal handshakes, just-in-time token renewal, the `127.0.0.1` HTTP stream relay, `.ts` DVR recording, and the single-connection sequential download worker.
+- **Playback Pipeline:** Borderless Win32 child surface running native `libmpv-2.dll` (`D3D11VA`) with WebView2 overlay controls and seamless fallback to HTML5 or external VLC/mpv.
 
 ---
 
 ## Building from Source
 
 ### Prerequisites
-* [Node.js](https://nodejs.org/) (v18 or newer)
-* [Rust](https://www.rust-lang.org/tools/install) (latest stable toolchain)
-* [Tauri v2 Windows Prerequisites](https://v2.tauri.app/start/prerequisites/) (Microsoft C++ Build Tools & WebView2)
+- [Node.js](https://nodejs.org/) (v20 or newer)
+- [Rust](https://www.rust-lang.org/tools/install) (latest stable MSVC toolchain)
+- [Tauri v2 Windows Prerequisites](https://v2.tauri.app/start/prerequisites/) (Microsoft C++ Build Tools & WebView2)
+- **`libmpv-2.dll` (Windows x64):** Download the latest Windows x64 dev archive (`mpv-dev-x86_64-*.7z`) from [shinchiro/mpv-winbuild-cmake](https://github.com/shinchiro/mpv-winbuild-cmake/releases) and place `libmpv-2.dll` inside `src-tauri/` *(excluded from Git via `.gitignore`)*.
 
 ### Development & Production Build
 ```bash
@@ -96,24 +86,25 @@ npm install
 # Run in development mode
 npm run tauri dev
 
-# Build production Windows .msi installer
+# Build production Windows installers (.exe and .msi)
 npm run tauri build
 ```
 
-The compiled installer is generated at `src-tauri/target/release/bundle/msi/`.
+Compiled installers are generated inside `src-tauri/target/release/bundle/`.
 
 ---
 
 ## Roadmap
 
-* [ ] **Microsoft Store & `winget` Release:** Official Microsoft Store `.msix` distribution (with zero SmartScreen warnings) alongside Windows Package Manager (`winget`) support.
-* [ ] **Embedded `libmpv` Built-In Player:** Native, hardware-accelerated video playback rendered directly inside the main window via `libmpv` for instant channel zapping, full codec support, and seamless OSD controls.
-* [ ] **Multi-View / Sports Wall:** Tile 2 to 4 simultaneous borderless VLC/`mpv` windows in a grid.
-* [ ] **Scheduled EPG Recordings & `.mp4` Remux:** Schedule future recordings from the EPG with optional `ffmpeg` remuxing.
-* [ ] **Stream Watchdog & Failover:** Automatic stream freeze recovery and backup channel switching.
-* [ ] **Global Command Palette (`Ctrl+K`):** Unified fuzzy search across Live TV, VOD, Series, and EPG schedules across all sources.
-* [ ] **TMDB Enrichment & Subtitles:** Automatic movie/series metadata, trailers, and `.srt` subtitle loading.
-* [ ] **Encrypted Configuration Backup:** Portable export/import of portals, favorites, categories, and settings.
+- [x] **Embedded `libmpv` Built-In Player:** Native, hardware-accelerated video playback rendered directly inside the main window via `libmpv` with overlay controls and `.srt` subtitle support.
+- [x] **Stream Watchdog & Auto-Failover:** Automatic stream freeze recovery and exponential-backoff reconnection.
+- [x] **Offline VOD & Whole-Season Download Manager:** Sequential, connection-safe movie and season downloads with `.part` resume and batch queue controls.
+- [ ] **Microsoft Store & `winget` Release:** Official Microsoft Store `.msix` distribution (with zero SmartScreen warnings) alongside Windows Package Manager (`winget`) support.
+- [ ] **Scheduled EPG Recordings & `.mp4` Remux:** Schedule future recordings from the EPG with optional `ffmpeg` remuxing.
+- [ ] **Global Command Palette (`Ctrl+K`):** Unified fuzzy search across Live TV, VOD, Series, EPG schedules, and quick actions.
+- [ ] **Multi-View / Sports Wall:** Tile 2 to 4 simultaneous streams in a grid.
+- [ ] **TMDB Enrichment & Encrypted Configuration Backup:** Automatic movie/series metadata and portable export/import of portals, favorites, categories, and settings.
+
 ---
 
 ## Disclaimer
@@ -126,16 +117,18 @@ Copyright © 2026 **Malek Langar**. All rights reserved.
 
 Stalker Pulse is **free for private, personal, non-commercial use only**. Commercial use, redistribution, rebranding, or monetization of this software or its source code is strictly prohibited without a commercial license from the author. See the [LICENSE](LICENSE) file for full terms.
 
-# Privacy Policy — StalkerPulse IPTV
+---
+
+## Privacy Policy — StalkerPulse IPTV
 
 **Last updated:** December 2026
 
-StalkerPulse IPTV is designed with privacy in mind. All portal credentials, playlists, favorites, watch history, and DVR recordings are stored locally on your device and are never transmitted to the developer.
+StalkerPulse IPTV is designed with privacy in mind. All portal credentials, playlists, favorites, watch history, offline downloads, and DVR recordings are stored locally on your device and are never transmitted to the developer.
 
-## Data Collection
+### Data Collection
 - **Personal Information:** StalkerPulse IPTV does not collect, store, or share your name, email address, IP address, or IPTV portal credentials.
 - **Streaming Connections:** Your device connects directly to the IPTV servers you configure.
 - **Third-Party Advertising:** If banner advertisements are displayed, third-party ad providers may process basic non-personal technical data (such as device type, approximate region, and ad impressions) in accordance with their respective privacy policies.
 
-## Contact
+### Contact
 For privacy questions, open an issue at https://github.com/MalekLangar/stalker-iptv-player/issues.
