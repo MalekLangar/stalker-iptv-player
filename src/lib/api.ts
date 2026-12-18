@@ -127,6 +127,7 @@ export const api = {
     m3uSource?: string | null;
     xmltvUrl?: string | null;
     epgOffsetMinutes: number;
+    allowInsecureTls?: boolean;
     stbModel?: string | null;
     sn?: string | null;
     deviceId?: string | null;
@@ -144,6 +145,7 @@ export const api = {
       m3uSource: params.m3uSource ?? null,
       xmltvUrl: params.xmltvUrl ?? null,
       epgOffsetMinutes: params.epgOffsetMinutes,
+      allowInsecureTls: params.allowInsecureTls ?? false,
       stbModel: params.stbModel ?? null,
       sn: params.sn ?? null,
       deviceId: params.deviceId ?? null,
@@ -303,12 +305,20 @@ export const api = {
   saveCategoryPrefs: (
     portalId: string,
     section: 'live' | 'vod' | 'series',
-    prefs: CategoryPref[]
-  ) => invoke<CategoryPref[]>('save_category_prefs', { portalId, section, prefs }),
+    prefs: CategoryPref[],
+    currentPin?: string | null
+  ) =>
+    invoke<CategoryPref[]>('save_category_prefs', {
+      portalId,
+      section,
+      prefs,
+      currentPin: currentPin ?? null,
+    }),
 
   hasParentalPin: () => invoke<boolean>('has_parental_pin'),
 
-  setParentalPin: (pin: string) => invoke<void>('set_parental_pin', { pin }),
+  setParentalPin: (pin: string, currentPin?: string | null) =>
+    invoke<void>('set_parental_pin', { pin, currentPin: currentPin ?? null }),
 
   verifyParentalPin: (pin: string) => invoke<boolean>('verify_parental_pin', { pin }),
 

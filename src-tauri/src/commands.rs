@@ -1,12 +1,23 @@
+use crate::downloads::DownloadManager;
 use crate::m3u::{authenticate_m3u, fetch_xmltv_epg};
 use crate::models::{
     AppSettings, CategoryItem, CategoryPref, ChannelEpgSummary, ChannelItem, ConnectionDiagnostic,
     DiagnosticCheck, EpisodeItem, FavoriteItem, MediaItem, PagedChannelResponse,
-    PagedMediaResponse, PersistedStore, PlaybackResolution, PortalDiagnosticsReport,
-    PortalProfile, ProviderType, RawEpgEvent, RecordingEntry, SeasonItem, VlcStatus,
-    WatchHistoryItem, WatchProgressEntry,
+    PagedMediaResponse, PersistedStore, PersistedStoreDto, PlaybackResolution,
+    PortalDiagnosticsReport, PortalProfile, PortalProfileDto, ProviderType, RawEpgEvent,
+    RecordingEntry, SeasonItem, VlcStatus, WatchHistoryItem, WatchProgressEntry,
 };
-use crate::proxy::percent_encode_component;
+use crate::proxy::build_proxied_stream_url;
+use crate::secrets::{
+    delete_all_portal_secrets, hydrate_portal_secrets, set_portal_secret, SecretField,
+};
+use crate::security::{
+    ct_eq_str, validate_recordings_dir, validate_tracked_local_media_path, validate_vlc_custom_path,
+};
+use argon2::{
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
+    Argon2,
+};
 use crate::stalker::{
     authenticate_portal, build_epg_summary, fetch_all_channels_raw, fetch_live_categories,
     fetch_live_channels_page, fetch_media_categories, fetch_media_list, fetch_season_episodes,
@@ -43,12 +54,15 @@ fn clean_opt_field(val: Option<String>) -> Option<String> {
 }
 
 #[tauri::command]
-pub async fn get_persisted_state(state: State<'_, Arc<AppState>>) -> Result<PersistedStore, String> {
+pub async fn get_persisted_state(
+    state: State<'_, Arc<AppState>>,
+) -> Result<PersistedStoreDto, String> {
     let store = state.store.read().await;
-    Ok(store.clone())
+    Ok(PersistedStoreDto::from(&*store))
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn save_portal_profile(
     state: State<'_, Arc<AppState>>,
     id: Option<String>,
@@ -61,17 +75,19 @@ pub async fn save_portal_profile(
     m3u_source: Option<String>,
     xmltv_url: Option<String>,
     epg_offset_minutes: i32,
+    allow_insecure_tls: Option<bool>,
     stb_model: Option<String>,
     sn: Option<String>,
     device_id: Option<String>,
     device_id2: Option<String>,
     signature: Option<String>,
-) -> Result<PortalProfile, String> {
+) -> Result<PortalProfileDto, String> {
     let ptype = provider_type.unwrap_or(ProviderType::Stalker);
     let clean_username = clean_opt_field(username);
     let clean_password = clean_opt_field(password);
     let clean_m3u = clean_opt_field(m3u_source);
     let clean_xmltv = clean_opt_field(xmltv_url);
+    let insecure_tls = allow_insecure_tls.unwrap_or(false);
 
     let (final_url, formatted_mac) = match ptype {
         ProviderType::Stalker => {
@@ -85,8 +101,11 @@ pub async fn save_portal_profile(
             if portal_url.trim().is_empty() {
                 return Err("Server URL is required for Xtream Codes.".into());
             }
-            if clean_username.is_none() || clean_password.is_none() {
-                return Err("Username and password are required for Xtream Codes.".into());
+            if clean_username.is_none() {
+                return Err("Username is required for Xtream Codes.".into());
+            }
+            if id.is_none() && clean_password.is_none() {
+                return Err("Password is required for Xtream Codes.".into());
             }
             (portal_url.trim().to_string(), String::new())
         }
@@ -119,52 +138,118 @@ pub async fn save_portal_profile(
     let clean_sig = clean_opt_field(signature);
 
     let mut store = state.store.write().await;
-    let profile = if let Some(existing_id) = id {
-        if let Some(existing) = store.portals.iter_mut().find(|p| p.id == existing_id) {
-            existing.name = clean_name;
-            existing.provider_type = ptype;
-            existing.portal_url = final_url;
-            existing.mac_address = formatted_mac;
-            existing.username = clean_username;
-            existing.password = clean_password;
-            existing.m3u_source = clean_m3u;
-            existing.xmltv_url = clean_xmltv;
-            existing.epg_offset_minutes = clamped_offset;
-            existing.stb_model = normalized_model;
-            existing.sn = clean_sn;
-            existing.device_id = clean_dev1;
-            existing.device_id2 = clean_dev2;
-            existing.signature = clean_sig;
-            existing.clone()
-        } else {
+    let profile_dto = if let Some(existing_id) = id {
+        let Some(existing) = store.portals.iter_mut().find(|p| p.id == existing_id) else {
             return Err("Portal profile not found".into());
+        };
+
+        if ptype == ProviderType::Xtream
+            && clean_password.is_none()
+            && !existing.has_password
+            && existing.password.as_deref().map(str::is_empty).unwrap_or(true)
+        {
+            return Err("Password is required for Xtream Codes.".into());
         }
+
+        // Persist only newly supplied non-empty secrets; blank values preserve existing ones.
+        if let Some(ref val) = clean_password {
+            set_portal_secret(&existing.id, SecretField::Password, val)?;
+            existing.password = None;
+            existing.has_password = true;
+        }
+        if let Some(ref val) = clean_sn {
+            set_portal_secret(&existing.id, SecretField::Sn, val)?;
+            existing.sn = None;
+            existing.has_sn = true;
+        }
+        if let Some(ref val) = clean_dev1 {
+            set_portal_secret(&existing.id, SecretField::DeviceId, val)?;
+            existing.device_id = None;
+            existing.has_device_id = true;
+        }
+        if let Some(ref val) = clean_dev2 {
+            set_portal_secret(&existing.id, SecretField::DeviceId2, val)?;
+            existing.device_id2 = None;
+            existing.has_device_id2 = true;
+        }
+        if let Some(ref val) = clean_sig {
+            set_portal_secret(&existing.id, SecretField::Signature, val)?;
+            existing.signature = None;
+            existing.has_signature = true;
+        }
+
+        existing.name = clean_name;
+        existing.provider_type = ptype;
+        existing.portal_url = final_url;
+        existing.mac_address = formatted_mac;
+        existing.username = clean_username;
+        existing.m3u_source = clean_m3u;
+        existing.xmltv_url = clean_xmltv;
+        existing.epg_offset_minutes = clamped_offset;
+        existing.allow_insecure_tls = insecure_tls;
+        existing.stb_model = normalized_model;
+        PortalProfileDto::from(&*existing)
     } else {
+        let new_id = Uuid::new_v4().to_string();
+        let mut has_password = false;
+        let mut has_sn = false;
+        let mut has_device_id = false;
+        let mut has_device_id2 = false;
+        let mut has_signature = false;
+
+        if let Some(ref val) = clean_password {
+            set_portal_secret(&new_id, SecretField::Password, val)?;
+            has_password = true;
+        }
+        if let Some(ref val) = clean_sn {
+            set_portal_secret(&new_id, SecretField::Sn, val)?;
+            has_sn = true;
+        }
+        if let Some(ref val) = clean_dev1 {
+            set_portal_secret(&new_id, SecretField::DeviceId, val)?;
+            has_device_id = true;
+        }
+        if let Some(ref val) = clean_dev2 {
+            set_portal_secret(&new_id, SecretField::DeviceId2, val)?;
+            has_device_id2 = true;
+        }
+        if let Some(ref val) = clean_sig {
+            set_portal_secret(&new_id, SecretField::Signature, val)?;
+            has_signature = true;
+        }
+
         let created = PortalProfile {
-            id: Uuid::new_v4().to_string(),
+            id: new_id,
             name: clean_name,
             provider_type: ptype,
             portal_url: final_url,
             mac_address: formatted_mac,
             username: clean_username,
-            password: clean_password,
+            password: None,
+            has_password,
             m3u_source: clean_m3u,
             xmltv_url: clean_xmltv,
             epg_offset_minutes: clamped_offset,
+            allow_insecure_tls: insecure_tls,
             stb_model: normalized_model,
-            sn: clean_sn,
-            device_id: clean_dev1,
-            device_id2: clean_dev2,
-            signature: clean_sig,
+            sn: None,
+            has_sn,
+            device_id: None,
+            has_device_id,
+            device_id2: None,
+            has_device_id2,
+            signature: None,
+            has_signature,
             last_connected_at: None,
             account_info: None,
         };
-        store.portals.push(created.clone());
-        created
+        let dto = PortalProfileDto::from(&created);
+        store.portals.push(created);
+        dto
     };
 
     save_store(&state.store_path, &store)?;
-    Ok(profile)
+    Ok(profile_dto)
 }
 
 #[tauri::command]
@@ -177,14 +262,16 @@ pub async fn delete_portal_profile(
     if store.active_portal_id.as_deref() == Some(&portal_id) {
         store.active_portal_id = store.portals.first().map(|p| p.id.clone());
     }
-    save_store(&state.store_path, &store)
+    save_store(&state.store_path, &store)?;
+    delete_all_portal_secrets(&portal_id);
+    Ok(())
 }
 
 #[tauri::command]
 pub async fn connect_portal(
     state: State<'_, Arc<AppState>>,
     portal_id: String,
-) -> Result<PortalProfile, ConnectionDiagnostic> {
+) -> Result<PortalProfileDto, ConnectionDiagnostic> {
     let portal = {
         let store = state.store.read().await;
         store
@@ -205,13 +292,17 @@ pub async fn connect_portal(
             })?
     };
 
+    let hydrated_portal = hydrate_portal_secrets(&portal);
+    let api_client = state.http_client_for(hydrated_portal.allow_insecure_tls);
+
     state.clear_portal_caches().await;
 
-    let (session, account_status) = match portal.provider_type {
-        ProviderType::Stalker => authenticate_portal(&state.http_client, &portal).await?,
-        ProviderType::Xtream => authenticate_xtream(&state.http_client, &portal).await?,
+    let (session, account_status) = match hydrated_portal.provider_type {
+        ProviderType::Stalker => authenticate_portal(api_client, &hydrated_portal).await?,
+        ProviderType::Xtream => authenticate_xtream(api_client, &hydrated_portal).await?,
         ProviderType::M3u => {
-            let (sess, acct, cats, channels) = authenticate_m3u(&state.http_client, &portal).await?;
+            let (sess, acct, cats, channels) =
+                authenticate_m3u(api_client, &hydrated_portal).await?;
             state.categories_cache.write().await.live = Some(cats.clone());
             *state.m3u_channels_cache.write().await = Some((cats, channels));
             (sess, acct)
@@ -228,7 +319,7 @@ pub async fn connect_portal(
     let updated = if let Some(p) = store.portals.iter_mut().find(|p| p.id == portal_id) {
         p.last_connected_at = Some(Utc::now().timestamp());
         p.account_info = Some(account_status);
-        p.clone()
+        PortalProfileDto::from(&*p)
     } else {
         return Err(ConnectionDiagnostic {
             category: "network".into(),
@@ -290,12 +381,13 @@ pub async fn get_live_categories(
         return Ok(cached);
     }
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     let categories = match session.provider_type {
-        ProviderType::Stalker => fetch_live_categories(&state.http_client, &session)
+        ProviderType::Stalker => fetch_live_categories(api_client, &session)
             .await
             .map_err(|e| e.to_string())?,
         ProviderType::Xtream => {
-            fetch_xtream_categories(&state.http_client, &session, "get_live_categories").await?
+            fetch_xtream_categories(api_client, &session, "get_live_categories").await?
         }
         ProviderType::M3u => {
             if let Some((cats, _)) = state.m3u_channels_cache.read().await.as_ref() {
@@ -390,7 +482,11 @@ pub async fn get_live_channels_page(
         let all = if let Some(c) = cached_opt {
             c
         } else {
-            let fetched = fetch_xtream_live_streams(&state.http_client, &session).await?;
+            let fetched = fetch_xtream_live_streams(
+                state.http_client_for(session.allow_insecure_tls),
+                &session,
+            )
+            .await?;
             *state.xtream_live_cache.write().await = Some(fetched.clone());
             fetched
         };
@@ -422,8 +518,9 @@ pub async fn get_live_channels_page(
         });
     }
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     let (res, fallback_needed) = tokio::select! {
-        fetched = fetch_live_channels_page(&state.http_client, &session, cat, target_page, &search_norm) => {
+        fetched = fetch_live_channels_page(api_client, &session, cat, target_page, &search_norm) => {
             fetched.map_err(|e| e.to_string())?
         }
         _ = rx.wait_for(|&g| g != expected_gen) => {
@@ -449,7 +546,7 @@ pub async fn get_live_channels_page(
 
     if !needle.is_empty() && fallback_needed {
         let all_res = tokio::select! {
-            fetched_all = fetch_all_channels_raw(&state.http_client, &session) => fetched_all.ok(),
+            fetched_all = fetch_all_channels_raw(api_client, &session) => fetched_all.ok(),
             _ = rx.wait_for(|&g| g != expected_gen) => {
                 return Ok(PagedChannelResponse {
                     page: target_page,
@@ -502,12 +599,13 @@ async fn fetch_provider_short_epg(
     session: &ActiveSession,
     channel_id: &str,
 ) -> Result<Vec<RawEpgEvent>, String> {
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     match session.provider_type {
-        ProviderType::Stalker => fetch_short_epg(&state.http_client, session, channel_id)
+        ProviderType::Stalker => fetch_short_epg(api_client, session, channel_id)
             .await
             .map_err(|e| e.to_string()),
         ProviderType::Xtream => {
-            fetch_xtream_short_epg(&state.http_client, session, channel_id).await
+            fetch_xtream_short_epg(api_client, session, channel_id).await
         }
         ProviderType::M3u => {
             let Some(ref xmltv_url) = session.xmltv_url else {
@@ -517,7 +615,7 @@ async fn fetch_provider_short_epg(
             let map = if let Some(m) = existing {
                 m
             } else {
-                let fetched = fetch_xmltv_epg(&state.http_client, xmltv_url)
+                let fetched = fetch_xmltv_epg(api_client, xmltv_url)
                     .await
                     .unwrap_or_default();
                 *state.xmltv_epg_cache.write().await = Some(fetched.clone());
@@ -623,7 +721,7 @@ pub async fn get_batch_now_playing(
                 fetched_results.push((ch_id, events));
             }
         } else {
-            let client = state.http_client.clone();
+            let client = state.http_client_for(session.allow_insecure_tls).clone();
             let sess = session.clone();
             fetched_results = stream::iter(missing)
                 .map(|ch_id| {
@@ -682,12 +780,13 @@ pub async fn get_vod_categories(
         return Ok(cached);
     }
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     let cats = match session.provider_type {
-        ProviderType::Stalker => fetch_media_categories(&state.http_client, &session, "vod")
+        ProviderType::Stalker => fetch_media_categories(api_client, &session, "vod")
             .await
             .map_err(|e| e.to_string())?,
         ProviderType::Xtream => {
-            fetch_xtream_categories(&state.http_client, &session, "get_vod_categories").await?
+            fetch_xtream_categories(api_client, &session, "get_vod_categories").await?
         }
         ProviderType::M3u => vec![CategoryItem {
             id: "*".to_string(),
@@ -774,7 +873,11 @@ async fn fetch_cached_media_page(
             let all = if let Some(c) = cached {
                 c
             } else {
-                let fetched = fetch_xtream_vod_streams(&state.http_client, &session).await?;
+                let fetched = fetch_xtream_vod_streams(
+                    state.http_client_for(session.allow_insecure_tls),
+                    &session,
+                )
+                .await?;
                 *state.xtream_vod_cache.write().await = Some(fetched.clone());
                 fetched
             };
@@ -784,7 +887,11 @@ async fn fetch_cached_media_page(
             let all = if let Some(c) = cached {
                 c
             } else {
-                let fetched = fetch_xtream_series_list(&state.http_client, &session).await?;
+                let fetched = fetch_xtream_series_list(
+                    state.http_client_for(session.allow_insecure_tls),
+                    &session,
+                )
+                .await?;
                 *state.xtream_series_cache.write().await = Some(fetched.clone());
                 fetched
             };
@@ -809,8 +916,9 @@ async fn fetch_cached_media_page(
         return Ok(cached);
     }
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     let res = tokio::select! {
-        fetched = fetch_media_list(&state.http_client, &session, media_type, cat, target_page, &search_norm) => {
+        fetched = fetch_media_list(api_client, &session, media_type, cat, target_page, &search_norm) => {
             fetched.map_err(|e| e.to_string())?
         }
         _ = rx.wait_for(|&g| g != expected_gen) => {
@@ -869,12 +977,13 @@ pub async fn get_series_categories(
         return Ok(cached);
     }
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     let cats = match session.provider_type {
-        ProviderType::Stalker => fetch_media_categories(&state.http_client, &session, "series")
+        ProviderType::Stalker => fetch_media_categories(api_client, &session, "series")
             .await
             .map_err(|e| e.to_string())?,
         ProviderType::Xtream => {
-            fetch_xtream_categories(&state.http_client, &session, "get_series_categories").await?
+            fetch_xtream_categories(api_client, &session, "get_series_categories").await?
         }
         ProviderType::M3u => vec![CategoryItem {
             id: "*".to_string(),
@@ -909,13 +1018,14 @@ pub async fn get_series_seasons(
         .clone()
         .ok_or_else(|| "Not connected to any portal".to_string())?;
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     match session.provider_type {
-        ProviderType::Stalker => fetch_series_seasons(&state.http_client, &session, &series_id)
+        ProviderType::Stalker => fetch_series_seasons(api_client, &session, &series_id)
             .await
             .map_err(|e| e.to_string()),
         ProviderType::Xtream => {
             let (seasons, _) =
-                fetch_xtream_series_seasons_and_episodes(&state.http_client, &session, &series_id)
+                fetch_xtream_series_seasons_and_episodes(api_client, &session, &series_id)
                     .await?;
             Ok(seasons)
         }
@@ -945,15 +1055,16 @@ pub async fn get_series_episodes(
         .clone()
         .ok_or_else(|| "Not connected to any portal".to_string())?;
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     match session.provider_type {
         ProviderType::Stalker => {
-            fetch_season_episodes(&state.http_client, &session, &series_id, &season)
+            fetch_season_episodes(api_client, &session, &series_id, &season)
                 .await
                 .map_err(|e| e.to_string())
         }
         ProviderType::Xtream => {
             let (_, ep_map) =
-                fetch_xtream_series_seasons_and_episodes(&state.http_client, &session, &series_id)
+                fetch_xtream_series_seasons_and_episodes(api_client, &session, &series_id)
                     .await?;
             Ok(ep_map.get(&season.season_number).cloned().unwrap_or_default())
         }
@@ -977,8 +1088,9 @@ pub async fn create_episode_link(
         return Ok(episode.cmd);
     }
 
+    let api_client = state.http_client_for(session.allow_insecure_tls);
     let (direct_url, refreshed_session) =
-        resolve_episode_stream_link(&state.http_client, &session, &episode)
+        resolve_episode_stream_link(api_client, &session, &episode)
             .await
             .map_err(|e| e.to_string())?;
 
@@ -1007,8 +1119,9 @@ pub async fn play_episode(
     let direct_url = if session.provider_type != ProviderType::Stalker {
         episode.cmd.clone()
     } else {
+        let api_client = state.http_client_for(session.allow_insecure_tls);
         let (url, refreshed_session) =
-            resolve_episode_stream_link(&state.http_client, &session, &episode)
+            resolve_episode_stream_link(api_client, &session, &episode)
                 .await
                 .map_err(|e| e.to_string())?;
 
@@ -1052,7 +1165,7 @@ pub async fn resolve_channel_stream_url(
     }
 
     let (url, refreshed_session) = resolve_stream_link(
-        &state.http_client,
+        state.http_client_for(session.allow_insecure_tls),
         &session,
         &media_type,
         &cmd,
@@ -1091,7 +1204,7 @@ pub async fn play_media(
         cmd.clone()
     } else {
         let (url, refreshed_session) = resolve_stream_link(
-            &state.http_client,
+            state.http_client_for(session.allow_insecure_tls),
             &session,
             &media_type,
             &cmd,
@@ -1161,17 +1274,18 @@ async fn finalize_playback(
                 stb_model: session.stb_model.clone(),
                 token: session.token.clone(),
                 referer_url: normalize_portal_referer(&session.referer_url),
+                allow_insecure_tls: session.allow_insecure_tls,
                 created_at: Utc::now().timestamp(),
             },
         );
     }
 
-    let proxy_url = format!(
-        "http://127.0.0.1:{}/stream?url={}&portal_id={}&stream_id={}",
+    let proxy_url = build_proxied_stream_url(
         state.proxy_port,
-        percent_encode_component(&direct_url),
-        percent_encode_component(&session.portal_id),
-        percent_encode_component(&stream_id)
+        &direct_url,
+        &session.portal_id,
+        Some(&stream_id),
+        &state.proxy_auth_token,
     );
 
     let (target_player, proxy_vlc_streams, custom_vlc_path, saved_resume_secs) = {
@@ -1305,6 +1419,26 @@ pub async fn update_app_settings(
     state: State<'_, Arc<AppState>>,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
+    if let Some(ref raw_vlc) = settings.vlc_custom_path {
+        let trimmed = raw_vlc.trim();
+        if trimmed.is_empty() {
+            settings.vlc_custom_path = None;
+        } else {
+            let canon = validate_vlc_custom_path(trimmed)?;
+            settings.vlc_custom_path = Some(canon.to_string_lossy().to_string());
+        }
+    }
+
+    if let Some(ref raw_rec_dir) = settings.recordings_dir {
+        let trimmed = raw_rec_dir.trim();
+        if trimmed.is_empty() {
+            settings.recordings_dir = None;
+        } else {
+            let safe_dir = validate_recordings_dir(trimmed)?;
+            settings.recordings_dir = Some(safe_dir.to_string_lossy().to_string());
+        }
+    }
+
     let resolved = settings.resolved_default_player().to_string();
     settings.default_player = Some(resolved.clone());
     settings.default_to_vlc = resolved == "vlc";
@@ -1374,7 +1508,11 @@ pub async fn run_portal_diagnostics(
             latency_ms: Some(ms),
         });
     } else {
-        let ping_res = state.http_client.head(&session.api_endpoint).send().await;
+        let ping_res = state
+            .http_client_for(session.allow_insecure_tls)
+            .head(&session.api_endpoint)
+            .send()
+            .await;
         let ms = start.elapsed().as_millis() as u64;
         overall_latency = Some(ms);
         match ping_res {
@@ -1403,7 +1541,10 @@ pub async fn run_portal_diagnostics(
     match session.provider_type {
         ProviderType::Stalker => {
             let has_token = !session.token.is_empty();
-            let cat_ok = fetch_live_categories(&state.http_client, &session)
+            let cat_ok = fetch_live_categories(
+                state.http_client_for(session.allow_insecure_tls),
+                &session,
+            )
                 .await
                 .map(|c| !c.is_empty())
                 .unwrap_or(false);
@@ -1420,7 +1561,11 @@ pub async fn run_portal_diagnostics(
             });
         }
         ProviderType::Xtream => {
-            let cat_ok = fetch_xtream_categories(&state.http_client, &session, "get_live_categories")
+            let cat_ok = fetch_xtream_categories(
+                state.http_client_for(session.allow_insecure_tls),
+                &session,
+                "get_live_categories",
+            )
                 .await
                 .map(|c| !c.is_empty())
                 .unwrap_or(false);
@@ -1522,7 +1667,9 @@ async fn resolve_recordings_dir(state: &AppState) -> PathBuf {
     if let Some(dir) = custom {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            if let Ok(safe) = validate_recordings_dir(trimmed) {
+                return safe;
+            }
         }
     }
     state.default_recordings_dir.clone()
@@ -1541,7 +1688,14 @@ pub async fn start_recording(
         stream_url.clone()
     } else if let Some(ref sess) = session_opt {
         if sess.provider_type == ProviderType::Stalker {
-            let (url, _) = resolve_stream_link(&state.http_client, sess, "itv", &stream_url, None, None)
+            let (url, _) = resolve_stream_link(
+                state.http_client_for(sess.allow_insecure_tls),
+                sess,
+                "itv",
+                &stream_url,
+                None,
+                None,
+            )
                 .await
                 .map_err(|e| e.to_string())?;
             url
@@ -1587,13 +1741,18 @@ pub async fn start_recording(
     // Stream through the local 127.0.0.1 proxy so Stalker headers/redirects work,
     // and write chunks asynchronously via tokio::io::AsyncWriteExt.
     let proxy_rec_url = if direct_url.starts_with("http://127.0.0.1:") {
-        direct_url
+        if direct_url.contains(&format!("token={}", state.proxy_auth_token)) {
+            direct_url
+        } else {
+            return Err("Refusing to record from unauthenticated localhost URL.".into());
+        }
     } else {
-        format!(
-            "http://127.0.0.1:{}/stream?url={}&portal_id={}",
+        build_proxied_stream_url(
             state.proxy_port,
-            percent_encode_component(&direct_url),
-            percent_encode_component(&portal_id)
+            &direct_url,
+            &portal_id,
+            None,
+            &state.proxy_auth_token,
         )
     };
 
@@ -1769,29 +1928,58 @@ pub async fn open_recordings_folder(state: State<'_, Arc<AppState>>) -> Result<(
         .map_err(|e| format!("Failed to open recordings folder: {e}"))
 }
 
+async fn validate_local_recording_or_download(
+    state: &AppState,
+    downloads: &DownloadManager,
+    file_path: &str,
+) -> Result<PathBuf, String> {
+    let rec_dir = resolve_recordings_dir(state).await;
+    let dl_dir = rec_dir.join("Downloads");
+    let mut tracked: Vec<PathBuf> = state
+        .store
+        .read()
+        .await
+        .recordings
+        .iter()
+        .map(|r| PathBuf::from(&r.file_path))
+        .collect();
+    tracked.extend(
+        downloads
+            .items
+            .lock()
+            .await
+            .iter()
+            .map(|d| PathBuf::from(&d.file_path)),
+    );
+    validate_tracked_local_media_path(file_path, &[rec_dir, dl_dir], &tracked)
+}
+
 #[tauri::command]
 pub async fn play_recording(
     state: State<'_, Arc<AppState>>,
+    downloads: State<'_, Arc<DownloadManager>>,
     file_path: String,
     title: String,
 ) -> Result<(), String> {
+    let safe_path = validate_local_recording_or_download(&state, &downloads, &file_path).await?;
+    let safe_path_str = safe_path.to_string_lossy().to_string();
     let custom = state.store.read().await.settings.vlc_custom_path.clone();
     let vlc_bin = resolve_vlc_path(custom.as_deref())
         .ok_or_else(|| "VLC executable not found. Configure a custom VLC path in Settings.".to_string())?;
-    spawn_vlc_detached(&vlc_bin, &file_path, "", &title, None)
+    spawn_vlc_detached(&vlc_bin, &safe_path_str, "", &title, None)
 }
 
 #[tauri::command]
 pub async fn play_local_media(
     state: State<'_, Arc<AppState>>,
+    downloads: State<'_, Arc<DownloadManager>>,
     file_path: String,
     title: String,
     force_vlc: Option<bool>,
     resume_secs: Option<u64>,
 ) -> Result<PlaybackResolution, String> {
-    if !std::path::Path::new(&file_path).exists() {
-        return Err("Downloaded file no longer exists on disk.".to_string());
-    }
+    let safe_path = validate_local_recording_or_download(&state, &downloads, &file_path).await?;
+    let safe_path_str = safe_path.to_string_lossy().to_string();
 
     let (target_player, custom_vlc_path) = {
         let store = state.store.read().await;
@@ -1809,7 +1997,7 @@ pub async fn play_local_media(
     if target_player == "vlc" {
         match resolve_vlc_path(custom_vlc_path.as_deref()) {
             Some(bin) => {
-                match spawn_vlc_detached(&bin, &file_path, "", &title, resume_secs) {
+                match spawn_vlc_detached(&bin, &safe_path_str, "", &title, resume_secs) {
                     Ok(()) => launched_vlc = true,
                     Err(e) => vlc_error = Some(e),
                 }
@@ -1823,7 +2011,7 @@ pub async fn play_local_media(
     } else if target_player == "mpv" {
         match detect_mpv_executable() {
             Some(bin) => {
-                match crate::vlc::spawn_mpv_detached(&bin, &file_path, "", &title, resume_secs) {
+                match crate::vlc::spawn_mpv_detached(&bin, &safe_path_str, "", &title, resume_secs) {
                     Ok(()) => launched_vlc = true,
                     Err(e) => vlc_error = Some(e),
                 }
@@ -1835,8 +2023,8 @@ pub async fn play_local_media(
     }
 
     Ok(PlaybackResolution {
-        proxy_url: file_path.clone(),
-        direct_url: file_path,
+        proxy_url: safe_path_str.clone(),
+        direct_url: safe_path_str,
         title,
         launched_vlc,
         vlc_error,
@@ -1864,7 +2052,7 @@ pub async fn resolve_catchup_stream(
     let direct_url = match session.provider_type {
         ProviderType::Stalker => {
             let (url, refreshed) = resolve_archive_stream_link(
-                &state.http_client,
+                state.http_client_for(session.allow_insecure_tls),
                 &session,
                 &channel_id,
                 &cmd,
@@ -1908,6 +2096,10 @@ pub async fn resolve_catchup_stream(
     .await
 }
 
+const PIN_MAX_FREE_ATTEMPTS: u32 = 5;
+const PIN_BASE_LOCKOUT_SECS: i64 = 30;
+const PIN_MAX_LOCKOUT_SECS: i64 = 15 * 60;
+
 pub fn hash_pin_with_salt(pin: &str, salt: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(salt.as_bytes());
@@ -1918,7 +2110,94 @@ pub fn hash_pin_with_salt(pin: &str, salt: &str) -> String {
 }
 
 pub fn verify_pin_hash(pin: &str, salt: &str, expected_hash: &str) -> bool {
-    hash_pin_with_salt(pin, salt) == expected_hash
+    ct_eq_str(&hash_pin_with_salt(pin, salt), expected_hash)
+}
+
+pub fn hash_pin_argon2(pin: &str) -> Result<String, String> {
+    Argon2::default()
+        .hash_password(pin.as_bytes())
+        .map(|h| h.to_string())
+        .map_err(|e| format!("Failed to hash parental PIN: {e}"))
+}
+
+fn has_configured_pin(store: &PersistedStore) -> bool {
+    match store.parental_pin_hash.as_deref() {
+        Some(h) if h.starts_with("$argon2") => true,
+        Some(_) => store.parental_pin_salt.is_some(),
+        None => false,
+    }
+}
+
+/// Verifies a PIN against Argon2id PHC format (or legacy salted SHA-256 in constant time).
+/// Returns `(matched, needs_argon2_upgrade)`.
+fn verify_stored_pin(pin: &str, store: &PersistedStore) -> (bool, bool) {
+    let Some(stored_hash) = store.parental_pin_hash.as_deref() else {
+        return (true, false);
+    };
+    if stored_hash.starts_with("$argon2") {
+        let ok = PasswordHash::new(stored_hash)
+            .ok()
+            .map(|parsed| Argon2::default().verify_password(pin.as_bytes(), &parsed).is_ok())
+            .unwrap_or(false);
+        return (ok, false);
+    }
+    if let Some(salt) = store.parental_pin_salt.as_deref() {
+        let ok = verify_pin_hash(pin, salt, stored_hash);
+        return (ok, ok);
+    }
+    (false, false)
+}
+
+fn check_pin_lockout(store: &PersistedStore, now_ts: i64) -> Result<(), String> {
+    if store.pin_lockout_until_ts > now_ts {
+        let remaining = store.pin_lockout_until_ts - now_ts;
+        return Err(format!(
+            "Too many failed PIN attempts. Try again in {remaining}s."
+        ));
+    }
+    Ok(())
+}
+
+fn record_pin_failure(store: &mut PersistedStore, now_ts: i64) -> Option<i64> {
+    store.pin_failed_attempts = store.pin_failed_attempts.saturating_add(1);
+    if store.pin_failed_attempts >= PIN_MAX_FREE_ATTEMPTS {
+        let exp = (store.pin_failed_attempts - PIN_MAX_FREE_ATTEMPTS).min(6);
+        let lockout_secs = PIN_BASE_LOCKOUT_SECS
+            .saturating_mul(1i64 << exp)
+            .min(PIN_MAX_LOCKOUT_SECS);
+        store.pin_lockout_until_ts = now_ts + lockout_secs;
+        Some(lockout_secs)
+    } else {
+        None
+    }
+}
+
+fn reset_pin_failures(store: &mut PersistedStore) {
+    store.pin_failed_attempts = 0;
+    store.pin_lockout_until_ts = 0;
+}
+
+/// Checks PIN with persistent lockout + automatic legacy SHA-256 -> Argon2id upgrade.
+fn verify_and_upgrade_pin(store: &mut PersistedStore, pin: &str, now_ts: i64) -> Result<bool, String> {
+    check_pin_lockout(store, now_ts)?;
+    let (ok, needs_upgrade) = verify_stored_pin(pin, store);
+    if ok {
+        reset_pin_failures(store);
+        if needs_upgrade {
+            if let Ok(upgraded) = hash_pin_argon2(pin) {
+                store.parental_pin_hash = Some(upgraded);
+                store.parental_pin_salt = None;
+            }
+        }
+        Ok(true)
+    } else {
+        if let Some(lockout_secs) = record_pin_failure(store, now_ts) {
+            return Err(format!(
+                "Too many failed PIN attempts. Try again in {lockout_secs}s."
+            ));
+        }
+        Ok(false)
+    }
 }
 
 pub fn apply_category_prefs(
@@ -1991,8 +2270,37 @@ pub async fn save_category_prefs(
     portal_id: String,
     section: String,
     prefs: Vec<CategoryPref>,
+    current_pin: Option<String>,
 ) -> Result<Vec<CategoryPref>, String> {
     let mut store = state.store.write().await;
+
+    if has_configured_pin(&store) {
+        let new_protected_map: HashMap<&str, bool> = prefs
+            .iter()
+            .map(|p| (p.category_id.as_str(), p.pin_protected))
+            .collect();
+        let removes_or_disables_pin = store.category_prefs.iter().any(|existing| {
+            existing.portal_id == portal_id
+                && existing.section == section
+                && existing.pin_protected
+                && new_protected_map.get(existing.category_id.as_str()) != Some(&true)
+        });
+
+        if removes_or_disables_pin {
+            let now_ts = Utc::now().timestamp();
+            let provided = current_pin
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "Current Parental PIN is required to unlock or remove a PIN-protected category.".to_string())?;
+            let verify_res = verify_and_upgrade_pin(&mut store, provided, now_ts);
+            let _ = save_store(&state.store_path, &store);
+            if !verify_res? {
+                return Err("Incorrect Parental PIN.".into());
+            }
+        }
+    }
+
     store
         .category_prefs
         .retain(|p| !(p.portal_id == portal_id && p.section == section));
@@ -2004,23 +2312,39 @@ pub async fn save_category_prefs(
 #[tauri::command]
 pub async fn has_parental_pin(state: State<'_, Arc<AppState>>) -> Result<bool, String> {
     let store = state.store.read().await;
-    Ok(store.parental_pin_hash.is_some() && store.parental_pin_salt.is_some())
+    Ok(has_configured_pin(&store))
 }
 
 #[tauri::command]
 pub async fn set_parental_pin(
     state: State<'_, Arc<AppState>>,
     pin: String,
+    current_pin: Option<String>,
 ) -> Result<(), String> {
     let trimmed = pin.trim();
     if trimmed.len() != 4 || !trimmed.chars().all(|c| c.is_ascii_digit()) {
         return Err("Parental PIN must be exactly 4 digits.".into());
     }
-    let salt = Uuid::new_v4().to_string();
-    let hash = hash_pin_with_salt(trimmed, &salt);
+
     let mut store = state.store.write().await;
-    store.parental_pin_salt = Some(salt);
+    if has_configured_pin(&store) {
+        let now_ts = Utc::now().timestamp();
+        let provided = current_pin
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "Current Parental PIN is required to change the PIN.".to_string())?;
+        let verify_res = verify_and_upgrade_pin(&mut store, provided, now_ts);
+        let _ = save_store(&state.store_path, &store);
+        if !verify_res? {
+            return Err("Current PIN is incorrect.".into());
+        }
+    }
+
+    let hash = hash_pin_argon2(trimmed)?;
+    store.parental_pin_salt = None;
     store.parental_pin_hash = Some(hash);
+    reset_pin_failures(&mut store);
     save_store(&state.store_path, &store)
 }
 
@@ -2029,11 +2353,14 @@ pub async fn verify_parental_pin(
     state: State<'_, Arc<AppState>>,
     pin: String,
 ) -> Result<bool, String> {
-    let store = state.store.read().await;
-    match (&store.parental_pin_salt, &store.parental_pin_hash) {
-        (Some(salt), Some(hash)) => Ok(verify_pin_hash(pin.trim(), salt, hash)),
-        _ => Ok(true),
+    let mut store = state.store.write().await;
+    if !has_configured_pin(&store) {
+        return Ok(true);
     }
+    let now_ts = Utc::now().timestamp();
+    let verify_res = verify_and_upgrade_pin(&mut store, pin.trim(), now_ts);
+    save_store(&state.store_path, &store)?;
+    verify_res
 }
 
 #[tauri::command]
@@ -2042,13 +2369,17 @@ pub async fn clear_parental_pin(
     pin: String,
 ) -> Result<bool, String> {
     let mut store = state.store.write().await;
-    if let (Some(salt), Some(hash)) = (&store.parental_pin_salt, &store.parental_pin_hash) {
-        if !verify_pin_hash(pin.trim(), salt, hash) {
-            return Ok(false);
+    if has_configured_pin(&store) {
+        let now_ts = Utc::now().timestamp();
+        let verify_res = verify_and_upgrade_pin(&mut store, pin.trim(), now_ts);
+        if !verify_res.as_ref().copied().unwrap_or(false) {
+            save_store(&state.store_path, &store)?;
+            return verify_res;
         }
     }
     store.parental_pin_salt = None;
     store.parental_pin_hash = None;
+    reset_pin_failures(&mut store);
     save_store(&state.store_path, &store)?;
     Ok(true)
 }
@@ -2189,6 +2520,28 @@ mod tests {
         assert!(verify_pin_hash("4829", salt, &hash));
         assert!(!verify_pin_hash("0000", salt, &hash));
         assert!(!verify_pin_hash("4829", "other-salt", &hash));
+
+        // Argon2id PHC hashing, verification, legacy upgrade, and lockout
+        let argon_hash = hash_pin_argon2("4829").expect("argon2 hash");
+        assert!(argon_hash.starts_with("$argon2"));
+        let mut store = PersistedStore {
+            parental_pin_hash: Some(hash),
+            parental_pin_salt: Some(salt.into()),
+            ..Default::default()
+        };
+        assert!(!verify_and_upgrade_pin(&mut store, "0000", 1000).unwrap());
+        assert!(verify_and_upgrade_pin(&mut store, "4829", 1001).unwrap());
+        assert!(store.parental_pin_hash.as_deref().unwrap().starts_with("$argon2"));
+        assert!(store.parental_pin_salt.is_none());
+        assert_eq!(store.pin_failed_attempts, 0);
+
+        for i in 0..4 {
+            assert!(!verify_and_upgrade_pin(&mut store, "1111", 2000 + i).unwrap());
+        }
+        let err = verify_and_upgrade_pin(&mut store, "1111", 2005).unwrap_err();
+        assert!(err.contains("Too many failed PIN attempts"));
+        assert!(verify_and_upgrade_pin(&mut store, "4829", 2010).is_err());
+        assert!(verify_and_upgrade_pin(&mut store, "4829", 2040).unwrap());
     }
 
     #[test]

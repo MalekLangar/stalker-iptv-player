@@ -1,3 +1,7 @@
+use crate::security::{
+    cors_origin_header, ct_eq_str, read_response_text_limited, redact_headers_for_log,
+    redact_url_for_log, url_origin, validate_upstream_url, MAX_HLS_MANIFEST_BYTES,
+};
 use crate::stalker::MAG_USER_AGENT;
 use crate::state::{AppState, StreamTarget};
 use crate::vlc::normalize_portal_referer;
@@ -12,9 +16,7 @@ use axum::{
 use chrono::Utc;
 use futures_util::StreamExt;
 use serde::Deserialize;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use url::Url;
 
@@ -23,7 +25,26 @@ pub struct StreamQuery {
     pub url: String,
     pub portal_id: Option<String>,
     pub stream_id: Option<String>,
-    pub record_id: Option<String>,
+    pub token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TokenQuery {
+    pub token: Option<String>,
+}
+
+fn verify_proxy_token(state: &AppState, provided: Option<&str>) -> bool {
+    let Some(tok) = provided.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    ct_eq_str(tok, &state.proxy_auth_token)
+}
+
+fn apply_cors_headers(resp_headers: &mut HeaderMap, req_headers: &HeaderMap) {
+    if let Some(allowed_origin) = cors_origin_header(req_headers) {
+        resp_headers.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, allowed_origin);
+        resp_headers.insert(header::VARY, HeaderValue::from_static("Origin"));
+    }
 }
 
 pub fn percent_encode_component(input: &str) -> String {
@@ -85,12 +106,22 @@ async fn handle_query_stream(
     Query(query): Query<StreamQuery>,
     req_headers: HeaderMap,
 ) -> Response {
+    if !verify_proxy_token(&state, query.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
     let upstream_url = query.url.trim().to_string();
     if upstream_url.is_empty() {
         return (StatusCode::BAD_REQUEST, "Missing upstream stream url").into_response();
     }
 
     let mut resolved_stream_id = query.stream_id.clone().unwrap_or_default();
+    let explicit_portal_id = query
+        .portal_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut target = if !resolved_stream_id.is_empty() {
         state
             .stream_registry
@@ -98,18 +129,26 @@ async fn handle_query_stream(
             .await
             .get(&resolved_stream_id)
             .cloned()
+            .filter(|t| explicit_portal_id.map(|pid| pid == t.portal_id).unwrap_or(true))
     } else {
         None
     };
 
     if target.is_none() {
-        target = resolve_target_from_state(&state, &upstream_url, query.portal_id.as_deref()).await;
+        let Some(pid) = explicit_portal_id else {
+            return (
+                StatusCode::BAD_REQUEST,
+                "Missing required portal_id or registered stream_id",
+            )
+                .into_response();
+        };
+        target = resolve_target_from_state(&state, &upstream_url, pid).await;
     }
 
     let Some(mut target) = target else {
         return (
             StatusCode::NOT_FOUND,
-            "No active portal session available for stream",
+            "No portal session available for requested portal_id",
         )
             .into_response();
     };
@@ -135,8 +174,8 @@ async fn handle_query_stream(
         method,
         &upstream_url,
         &target,
+        &resolved_stream_id,
         &req_headers,
-        query.record_id.as_deref(),
     )
     .await
 }
@@ -144,10 +183,10 @@ async fn handle_query_stream(
 async fn resolve_target_from_state(
     state: &AppState,
     upstream_url: &str,
-    portal_id: Option<&str>,
+    portal_id: &str,
 ) -> Option<StreamTarget> {
     if let Some(session) = state.session.read().await.as_ref() {
-        if portal_id.map(|pid| pid == session.portal_id).unwrap_or(true) {
+        if portal_id == session.portal_id {
             return Some(StreamTarget {
                 portal_id: session.portal_id.clone(),
                 target_url: upstream_url.to_string(),
@@ -156,28 +195,28 @@ async fn resolve_target_from_state(
                 stb_model: session.stb_model.clone(),
                 token: session.token.clone(),
                 referer_url: normalize_portal_referer(&session.referer_url),
+                allow_insecure_tls: session.allow_insecure_tls,
                 created_at: Utc::now().timestamp(),
             });
         }
     }
 
-    if let Some(pid) = portal_id {
-        let store = state.store.read().await;
-        if let Some(portal) = store.portals.iter().find(|p| p.id == pid) {
-            return Some(StreamTarget {
-                portal_id: portal.id.clone(),
-                target_url: upstream_url.to_string(),
-                portal_base_host: portal.portal_url.clone(),
-                mac_address: portal.mac_address.clone(),
-                stb_model: portal
-                    .stb_model
-                    .clone()
-                    .unwrap_or_else(|| "MAG250".to_string()),
-                token: String::new(),
-                referer_url: normalize_portal_referer(&portal.portal_url),
-                created_at: Utc::now().timestamp(),
-            });
-        }
+    let store = state.store.read().await;
+    if let Some(portal) = store.portals.iter().find(|p| p.id == portal_id) {
+        return Some(StreamTarget {
+            portal_id: portal.id.clone(),
+            target_url: upstream_url.to_string(),
+            portal_base_host: portal.portal_url.clone(),
+            mac_address: portal.mac_address.clone(),
+            stb_model: portal
+                .stb_model
+                .clone()
+                .unwrap_or_else(|| "MAG250".to_string()),
+            token: String::new(),
+            referer_url: normalize_portal_referer(&portal.portal_url),
+            allow_insecure_tls: portal.allow_insecure_tls,
+            created_at: Utc::now().timestamp(),
+        });
     }
 
     None
@@ -187,8 +226,13 @@ async fn handle_primary_stream(
     State(state): State<Arc<AppState>>,
     method: Method,
     Path(stream_id): Path<String>,
+    Query(auth): Query<TokenQuery>,
     req_headers: HeaderMap,
 ) -> Response {
+    if !verify_proxy_token(&state, auth.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
     let target = {
         let reg = state.stream_registry.read().await;
         reg.get(&stream_id).cloned()
@@ -198,15 +242,20 @@ async fn handle_primary_stream(
         return (StatusCode::NOT_FOUND, "Stream session not found").into_response();
     };
 
-    relay_upstream(&state, method, &target.target_url, &target, &req_headers, None).await
+    relay_upstream(&state, method, &target.target_url, &target, &stream_id, &req_headers).await
 }
 
 async fn handle_hls_subresource(
     State(state): State<Arc<AppState>>,
     method: Method,
     Path((stream_id, encoded_url)): Path<(String, String)>,
+    Query(auth): Query<TokenQuery>,
     req_headers: HeaderMap,
 ) -> Response {
+    if !verify_proxy_token(&state, auth.token.as_deref()) {
+        return (StatusCode::UNAUTHORIZED, "Unauthorized").into_response();
+    }
+
     let target = {
         let reg = state.stream_registry.read().await;
         reg.get(&stream_id).cloned()
@@ -220,7 +269,7 @@ async fn handle_hls_subresource(
         return (StatusCode::BAD_REQUEST, "Malformed subresource URL").into_response();
     };
 
-    relay_upstream(&state, method, &decoded_url, &target, &req_headers, None).await
+    relay_upstream(&state, method, &decoded_url, &target, &stream_id, &req_headers).await
 }
 
 fn host_matches_portal(url_str: &str, portal_base_host: &str) -> bool {
@@ -263,6 +312,7 @@ async fn send_upstream_request(
     target: &StreamTarget,
     req_headers: &HeaderMap,
     full_mag_headers: bool,
+    send_cookie: bool,
     send_bearer: bool,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let req_method = match *method {
@@ -290,7 +340,7 @@ async fn send_upstream_request(
             .header("X-User-Agent", x_user_agent)
             .header(header::ACCEPT, "*/*");
 
-        if !target.mac_address.is_empty() {
+        if send_cookie && !target.mac_address.is_empty() {
             let cookie = format!("mac={}; stb_lang=en; timezone=UTC", target.mac_address);
             outbound = outbound.header(header::COOKIE, cookie);
         }
@@ -314,6 +364,7 @@ async fn send_with_clean_fallback(
     target: &StreamTarget,
     req_headers: &HeaderMap,
     same_host: bool,
+    same_origin: bool,
 ) -> Result<reqwest::Response, reqwest::Error> {
     let first = send_upstream_request(
         client,
@@ -322,23 +373,28 @@ async fn send_with_clean_fallback(
         target,
         req_headers,
         true,
-        same_host,
+        same_origin,
+        same_host && same_origin,
     )
     .await;
 
     let retry_url: Option<String> = match &first {
         Ok(resp) if matches!(resp.status().as_u16(), 400 | 401 | 403) => {
             let final_u = resp.url().to_string();
+            #[cfg(debug_assertions)]
             eprintln!(
-                "[proxy retry_on_status] url={final_u} status={}; retrying with User-Agent + Referer only",
+                "[proxy retry_on_status] url={} status={}; retrying with User-Agent + Referer only",
+                redact_url_for_log(&final_u),
                 resp.status().as_u16()
             );
             Some(final_u)
         }
         Err(e) if !e.is_builder() => {
             let failed_u = e.url().map(|u| u.to_string()).unwrap_or_else(|| url.to_string());
+            #[cfg(debug_assertions)]
             eprintln!(
-                "[proxy retry_on_error] url={failed_u} error={}; retrying with User-Agent + Referer only",
+                "[proxy retry_on_error] url={} error={}; retrying with User-Agent + Referer only",
+                redact_url_for_log(&failed_u),
                 format_error_chain(e)
             );
             Some(failed_u)
@@ -353,6 +409,7 @@ async fn send_with_clean_fallback(
             &clean_url,
             target,
             req_headers,
+            false,
             false,
             false,
         )
@@ -375,33 +432,42 @@ async fn relay_upstream(
     method: Method,
     upstream_url: &str,
     target: &StreamTarget,
+    stream_id: &str,
     req_headers: &HeaderMap,
-    record_id: Option<&str>,
 ) -> Response {
+    let client = state.proxy_client_for(target.allow_insecure_tls);
+    let initial_origin = url_origin(upstream_url);
     let mut current_url = upstream_url.to_string();
     let mut active_method = method.clone();
     let mut upstream_resp: Option<reqwest::Response> = None;
 
     for _hop in 0..10 {
+        if let Err(err) = validate_upstream_url(&current_url, &target.portal_base_host).await {
+            return (StatusCode::FORBIDDEN, format!("Blocked upstream URL: {err}")).into_response();
+        }
+
         let same_host = host_matches_portal(&current_url, &target.portal_base_host);
+        let same_origin = initial_origin.is_some() && url_origin(&current_url) == initial_origin;
 
         let mut resp = match send_with_clean_fallback(
-            &state.stream_client,
+            client,
             &active_method,
             &current_url,
             target,
             req_headers,
             same_host,
+            same_origin,
         )
         .await
         {
             Ok(r) => r,
             Err(e) => {
                 let chain = format_error_chain(&e);
-                eprintln!("[proxy 502] url={current_url} error={chain}");
+                #[cfg(debug_assertions)]
+                eprintln!("[proxy 502] url={} error={chain}", redact_url_for_log(&current_url));
                 return (
                     StatusCode::BAD_GATEWAY,
-                    format!("Upstream stream connection error for {current_url}: {chain}"),
+                    format!("Upstream stream connection error: {chain}"),
                 )
                     .into_response();
             }
@@ -411,24 +477,27 @@ async fn relay_upstream(
         if active_method == Method::HEAD && matches!(code, 405 | 501) {
             active_method = Method::GET;
             resp = match send_with_clean_fallback(
-                &state.stream_client,
+                client,
                 &active_method,
                 &current_url,
                 target,
                 req_headers,
                 same_host,
+                same_origin,
             )
             .await
             {
                 Ok(r) => r,
                 Err(e) => {
                     let chain = format_error_chain(&e);
-                    eprintln!("[proxy 502] url={current_url} head_fallback_error={chain}");
+                    #[cfg(debug_assertions)]
+                    eprintln!(
+                        "[proxy 502] url={} head_fallback_error={chain}",
+                        redact_url_for_log(&current_url)
+                    );
                     return (
                         StatusCode::BAD_GATEWAY,
-                        format!(
-                            "Upstream stream connection error on HEAD fallback for {current_url}: {chain}"
-                        ),
+                        format!("Upstream stream connection error on HEAD fallback: {chain}"),
                     )
                         .into_response();
                 }
@@ -440,8 +509,11 @@ async fn relay_upstream(
             if let Some(loc) = resp.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) {
                 if let Ok(base) = Url::parse(&current_url) {
                     if let Ok(next_url) = base.join(loc.trim()) {
+                        #[cfg(debug_assertions)]
                         eprintln!(
-                            "[proxy redirect] status={code} from={current_url} to={next_url}"
+                            "[proxy redirect] status={code} from={} to={}",
+                            redact_url_for_log(&current_url),
+                            redact_url_for_log(next_url.as_str())
                         );
                         if code == 303 && active_method != Method::HEAD {
                             active_method = Method::GET;
@@ -458,10 +530,14 @@ async fn relay_upstream(
     }
 
     let Some(upstream_resp) = upstream_resp else {
-        eprintln!("[proxy 502] url={current_url} reason=too_many_redirects");
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[proxy 502] url={} reason=too_many_redirects",
+            redact_url_for_log(&current_url)
+        );
         return (
             StatusCode::BAD_GATEWAY,
-            format!("Too many redirects resolving upstream stream {current_url}"),
+            "Too many redirects resolving upstream stream".to_string(),
         )
             .into_response();
     };
@@ -469,10 +545,12 @@ async fn relay_upstream(
     let status =
         StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::OK);
     let final_url = upstream_resp.url().to_string();
+    #[cfg(debug_assertions)]
     eprintln!(
-        "[proxy upstream] url={final_url} status={} headers={:?}",
+        "[proxy upstream] url={} status={} headers={}",
+        redact_url_for_log(&final_url),
         status.as_u16(),
-        upstream_resp.headers()
+        redact_headers_for_log(upstream_resp.headers())
     );
 
     let content_type = upstream_resp
@@ -497,10 +575,7 @@ async fn relay_upstream(
     if let Some(ar) = upstream_resp.headers().get(header::ACCEPT_RANGES) {
         resp_headers.insert(header::ACCEPT_RANGES, ar.clone());
     }
-    resp_headers.insert(
-        header::ACCESS_CONTROL_ALLOW_ORIGIN,
-        HeaderValue::from_static("*"),
-    );
+    apply_cors_headers(&mut resp_headers, req_headers);
 
     if method == Method::HEAD {
         let mut response = Response::new(Body::empty());
@@ -513,17 +588,22 @@ async fn relay_upstream(
     let is_hls_manifest = (content_type.to_ascii_lowercase().contains("mpegurl")
         || url_looks_like_m3u8(&final_url)
         || url_looks_like_m3u8(&current_url))
-        && content_length.map(|len| len <= 2 * 1024 * 1024).unwrap_or(true);
+        && content_length
+            .map(|len| len <= MAX_HLS_MANIFEST_BYTES as u64)
+            .unwrap_or(true);
 
     if is_hls_manifest {
-        let manifest_text = match upstream_resp.text().await {
+        let manifest_text = match read_response_text_limited(upstream_resp, MAX_HLS_MANIFEST_BYTES).await {
             Ok(txt) => txt,
             Err(e) => {
-                let chain = format_error_chain(&e);
-                eprintln!("[proxy 502] url={final_url} manifest_read_error={chain}");
+                #[cfg(debug_assertions)]
+                eprintln!(
+                    "[proxy 502] url={} manifest_read_error={e}",
+                    redact_url_for_log(&final_url)
+                );
                 return (
                     StatusCode::BAD_GATEWAY,
-                    format!("Failed to read HLS manifest from {final_url}: {chain}"),
+                    format!("Failed to read HLS manifest: {e}"),
                 )
                     .into_response();
             }
@@ -534,6 +614,8 @@ async fn relay_upstream(
             &final_url,
             state.proxy_port,
             &target.portal_id,
+            Some(stream_id),
+            &state.proxy_auth_token,
         );
 
         let mut resp = Response::new(Body::from(rewritten));
@@ -542,71 +624,25 @@ async fn relay_upstream(
             header::CONTENT_TYPE,
             HeaderValue::from_static("application/vnd.apple.mpegurl"),
         );
-        resp.headers_mut().insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            HeaderValue::from_static("*"),
-        );
+        apply_cors_headers(resp.headers_mut(), req_headers);
         return resp;
     }
-
-    // Optional DVR teeing sink when record_id matches an active recording
-    let tee_sink: Option<(
-        tokio::io::BufWriter<tokio::fs::File>,
-        Arc<AtomicU64>,
-        tokio::sync::watch::Receiver<bool>,
-    )> = if let Some(rid) = record_id {
-        let handle_opt = state.active_recordings.read().await.get(rid).cloned();
-        if let Some(h) = handle_opt {
-            if let Ok(file) = tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&h.file_path)
-                .await
-            {
-                Some((
-                    tokio::io::BufWriter::new(file),
-                    h.bytes_written,
-                    h.cancel_tx.subscribe(),
-                ))
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    } else {
-        None
-    };
 
     // Stream chunks directly through a small bounded channel and close upstream immediately on drop.
     let (tx, rx) = tokio::sync::mpsc::channel::<Result<bytes::Bytes, std::io::Error>>(4);
     let mut byte_stream = upstream_resp.bytes_stream();
     tokio::spawn(async move {
-        let mut sink = tee_sink;
         loop {
             tokio::select! {
                 _ = tx.closed() => break,
                 chunk_opt = byte_stream.next() => {
                     let Some(chunk_res) = chunk_opt else { break; };
-                    if let Ok(ref bytes_chunk) = chunk_res {
-                        if let Some((ref mut writer, ref counter, ref cancel_rx)) = sink {
-                            if !*cancel_rx.borrow() {
-                                if writer.write_all(bytes_chunk).await.is_ok() {
-                                    counter.fetch_add(bytes_chunk.len() as u64, Ordering::Relaxed);
-                                }
-                            }
-                        }
-                    }
                     let mapped = chunk_res.map_err(std::io::Error::other);
                     if tx.send(mapped).await.is_err() {
                         break;
                     }
                 }
             }
-        }
-        if let Some((mut writer, _, _)) = sink {
-            let _ = writer.flush().await;
-            let _ = writer.shutdown().await;
         }
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
@@ -620,14 +656,27 @@ async fn relay_upstream(
     response
 }
 
-fn build_proxied_stream_url(proxy_port: u16, target_url: &str, portal_id: &str) -> String {
+pub fn build_proxied_stream_url(
+    proxy_port: u16,
+    target_url: &str,
+    portal_id: &str,
+    stream_id: Option<&str>,
+    auth_token: &str,
+) -> String {
     let encoded_url = percent_encode_component(target_url);
-    if portal_id.is_empty() {
-        format!("http://127.0.0.1:{proxy_port}/stream?url={encoded_url}")
-    } else {
-        let encoded_pid = percent_encode_component(portal_id);
-        format!("http://127.0.0.1:{proxy_port}/stream?url={encoded_url}&portal_id={encoded_pid}")
+    let encoded_token = percent_encode_component(auth_token);
+    let mut out = format!("http://127.0.0.1:{proxy_port}/stream?url={encoded_url}");
+    if !portal_id.is_empty() {
+        out.push_str("&portal_id=");
+        out.push_str(&percent_encode_component(portal_id));
     }
+    if let Some(sid) = stream_id.filter(|s| !s.is_empty()) {
+        out.push_str("&stream_id=");
+        out.push_str(&percent_encode_component(sid));
+    }
+    out.push_str("&token=");
+    out.push_str(&encoded_token);
+    out
 }
 
 fn rewrite_hls_manifest(
@@ -635,6 +684,8 @@ fn rewrite_hls_manifest(
     base_url_str: &str,
     proxy_port: u16,
     portal_id: &str,
+    stream_id: Option<&str>,
+    auth_token: &str,
 ) -> String {
     let Ok(base_url) = Url::parse(base_url_str) else {
         return manifest.to_string();
@@ -650,7 +701,7 @@ fn rewrite_hls_manifest(
 
         if trimmed.starts_with('#') {
             if let Some(rewritten_tag) =
-                rewrite_tag_uri(trimmed, &base_url, proxy_port, portal_id)
+                rewrite_tag_uri(trimmed, &base_url, proxy_port, portal_id, stream_id, auth_token)
             {
                 out.push_str(&rewritten_tag);
             } else {
@@ -665,6 +716,8 @@ fn rewrite_hls_manifest(
                 proxy_port,
                 resolved.as_str(),
                 portal_id,
+                stream_id,
+                auth_token,
             ));
             out.push('\n');
         } else {
@@ -680,13 +733,21 @@ fn rewrite_tag_uri(
     base_url: &Url,
     proxy_port: u16,
     portal_id: &str,
+    stream_id: Option<&str>,
+    auth_token: &str,
 ) -> Option<String> {
     let uri_marker = "URI=\"";
     let start = tag.find(uri_marker)? + uri_marker.len();
     let end = tag[start..].find('"')? + start;
     let raw_uri = &tag[start..end];
     let resolved = base_url.join(raw_uri).ok()?;
-    let proxied = build_proxied_stream_url(proxy_port, resolved.as_str(), portal_id);
+    let proxied = build_proxied_stream_url(
+        proxy_port,
+        resolved.as_str(),
+        portal_id,
+        stream_id,
+        auth_token,
+    );
     Some(format!("{}{}{}", &tag[..start], proxied, &tag[end..]))
 }
 
@@ -740,9 +801,11 @@ mod tests {
             "http://edge.example.com/hls/live.m3u8",
             45678,
             "portal-1",
+            None,
+            "deadbeef",
         );
-        assert!(rewritten.contains("URI=\"http://127.0.0.1:45678/stream?url=http%3A%2F%2Fedge.example.com%2Fhls%2Fkeys%2Fenc.key&portal_id=portal-1\""));
-        assert!(rewritten.contains("http://127.0.0.1:45678/stream?url=http%3A%2F%2Fedge.example.com%2Fhls%2Fseg001.ts&portal_id=portal-1"));
-        assert!(rewritten.contains("http://127.0.0.1:45678/stream?url=https%3A%2F%2Fcdn.example.com%2Fseg002.ts%3Ftoken%3Dabc&portal_id=portal-1"));
+        assert!(rewritten.contains("URI=\"http://127.0.0.1:45678/stream?url=http%3A%2F%2Fedge.example.com%2Fhls%2Fkeys%2Fenc.key&portal_id=portal-1&token=deadbeef\""));
+        assert!(rewritten.contains("http://127.0.0.1:45678/stream?url=http%3A%2F%2Fedge.example.com%2Fhls%2Fseg001.ts&portal_id=portal-1&token=deadbeef"));
+        assert!(rewritten.contains("http://127.0.0.1:45678/stream?url=https%3A%2F%2Fcdn.example.com%2Fseg002.ts%3Ftoken%3Dabc&portal_id=portal-1&token=deadbeef"));
     }
 }

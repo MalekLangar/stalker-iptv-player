@@ -2,6 +2,7 @@
   import { X, Eye, EyeOff, ArrowUp, ArrowDown, Lock, Unlock } from 'lucide-svelte';
   import { api } from '../api';
   import type { CategoryItem, CategoryPref } from '../types';
+  import PinModal from './PinModal.svelte';
 
   interface Props {
     open: boolean;
@@ -34,11 +35,17 @@
 
   let rows: EditableRow[] = $state([]);
   let saving = $state(false);
+  let errorMsg: string | null = $state(null);
+  let pinModalOpen = $state(false);
+  let pendingPrefs: CategoryPref[] | null = $state(null);
 
   const ADULT_RE = /\b(adult|xxx|18\+|erotic|porn)\b/i;
 
   $effect(() => {
     if (open) {
+      errorMsg = null;
+      pinModalOpen = false;
+      pendingPrefs = null;
       const prefMap = new Map(prefs.map((p) => [p.category_id, p]));
       const nonAll = categories.filter((c) => c.id !== '*');
       const ordered = [...nonAll].sort((a, b) => {
@@ -67,23 +74,46 @@
     rows = copy;
   }
 
-  async function save() {
+  async function commitSave(nextPrefs: CategoryPref[], currentPin?: string | null) {
     saving = true;
+    errorMsg = null;
     try {
-      const nextPrefs: CategoryPref[] = rows.map((r, idx) => ({
-        portal_id: portalId,
-        section,
-        category_id: r.category_id,
-        hidden: r.hidden,
-        sort_order: idx,
-        pin_protected: r.pin_protected,
-      }));
-      const saved = await api.saveCategoryPrefs(portalId, section, nextPrefs);
+      const saved = await api.saveCategoryPrefs(portalId, section, nextPrefs, currentPin);
       onSaved(saved);
       onClose();
+    } catch (err) {
+      errorMsg = String(err);
+      throw err;
     } finally {
       saving = false;
     }
+  }
+
+  async function save() {
+    errorMsg = null;
+    const nextPrefs: CategoryPref[] = rows.map((r, idx) => ({
+      portal_id: portalId,
+      section,
+      category_id: r.category_id,
+      hidden: r.hidden,
+      sort_order: idx,
+      pin_protected: r.pin_protected,
+    }));
+
+    const nextMap = new Map(nextPrefs.map((p) => [p.category_id, p.pin_protected]));
+    const removesOrDisablesPin = prefs.some(
+      (existing) => existing.pin_protected && nextMap.get(existing.category_id) !== true
+    );
+
+    if (pinEnabled && removesOrDisablesPin) {
+      pendingPrefs = nextPrefs;
+      pinModalOpen = true;
+      return;
+    }
+
+    try {
+      await commitSave(nextPrefs, null);
+    } catch {}
   }
 </script>
 
@@ -101,6 +131,11 @@
       </div>
 
       <div class="flex-1 overflow-y-auto p-4 space-y-1.5">
+        {#if errorMsg}
+          <div class="mb-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+            {errorMsg}
+          </div>
+        {/if}
         {#each rows as row, idx (row.category_id)}
           <div
             class="flex items-center justify-between gap-2 rounded-xl border border-surface-800 bg-surface-850 px-3 py-2 {row.hidden
@@ -181,3 +216,21 @@
     </div>
   </div>
 {/if}
+
+<PinModal
+  open={pinModalOpen}
+  mode="verify"
+  title="Verify Parental PIN"
+  subtitle="Enter your current 4-digit PIN to unlock or remove a PIN-protected category."
+  onClose={() => {
+    pinModalOpen = false;
+    pendingPrefs = null;
+  }}
+  onSubmit={async (pin) => {
+    if (!pendingPrefs) return false;
+    const toSave = pendingPrefs;
+    await commitSave(toSave, pin);
+    pendingPrefs = null;
+    return true;
+  }}
+/>

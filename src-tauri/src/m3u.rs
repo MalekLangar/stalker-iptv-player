@@ -2,10 +2,12 @@ use crate::models::{
     AccountStatus, CategoryItem, ChannelItem, ConnectionDiagnostic, PortalProfile, ProviderType,
     RawEpgEvent,
 };
+use crate::security::{
+    read_response_text_limited, validate_local_m3u_path, MAX_PLAYLIST_BYTES,
+};
 use crate::state::ActiveSession;
 use chrono::DateTime;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 fn extract_attr(line: &str, key: &str) -> Option<String> {
     let patterns = [format!("{key}=\""), format!("{key}='")];
@@ -192,19 +194,23 @@ pub async fn authenticate_m3u(
                 Some(status),
             ));
         }
-        let text = resp.text().await.map_err(|e| {
-            m3u_diag(
-                format!("Failed to read M3U response body: {e}"),
-                source.clone(),
-                Some(status),
-            )
-        })?;
+        let text = read_response_text_limited(resp, MAX_PLAYLIST_BYTES)
+            .await
+            .map_err(|e| {
+                m3u_diag(
+                    format!("Failed to read M3U response body: {e}"),
+                    source.clone(),
+                    Some(status),
+                )
+            })?;
         (text, Some(status))
     } else {
-        let path = Path::new(&source);
-        let text = tokio::fs::read_to_string(path).await.map_err(|e| {
+        let safe_path = validate_local_m3u_path(&source).map_err(|err| {
+            m3u_diag(err, source.clone(), None)
+        })?;
+        let text = tokio::fs::read_to_string(&safe_path).await.map_err(|e| {
             m3u_diag(
-                format!("Failed to read local M3U file ({source}): {e}"),
+                format!("Failed to read local M3U file: {e}"),
                 source.clone(),
                 None,
             )
@@ -233,6 +239,7 @@ pub async fn authenticate_m3u(
         device_id: None,
         device_id2: None,
         signature: None,
+        allow_insecure_tls: portal.allow_insecure_tls,
     };
 
     let account = AccountStatus {
@@ -298,8 +305,7 @@ pub async fn fetch_xmltv_epg(
     if !resp.status().is_success() {
         return Err(format!("XMLTV HTTP {}", resp.status()));
     }
-    let body = resp
-        .text()
+    let body = read_response_text_limited(resp, MAX_PLAYLIST_BYTES)
         .await
         .map_err(|e| format!("Failed to read XMLTV body: {e}"))?;
 

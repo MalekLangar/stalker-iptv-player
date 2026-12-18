@@ -27,6 +27,7 @@ pub struct ActiveSession {
     pub device_id: Option<String>,
     pub device_id2: Option<String>,
     pub signature: Option<String>,
+    pub allow_insecure_tls: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -38,6 +39,7 @@ pub struct StreamTarget {
     pub stb_model: String,
     pub token: String,
     pub referer_url: String,
+    pub allow_insecure_tls: bool,
     pub created_at: i64,
 }
 
@@ -129,7 +131,12 @@ pub struct ActiveRecordingHandle {
 
 pub struct AppState {
     pub http_client: reqwest::Client,
+    pub http_client_insecure: reqwest::Client,
     pub stream_client: reqwest::Client,
+    pub stream_client_insecure: reqwest::Client,
+    pub proxy_client: reqwest::Client,
+    pub proxy_client_insecure: reqwest::Client,
+    pub proxy_auth_token: String,
     pub store_path: PathBuf,
     pub default_recordings_dir: PathBuf,
     pub store: RwLock<PersistedStore>,
@@ -154,9 +161,15 @@ pub struct AppState {
 }
 
 impl AppState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         http_client: reqwest::Client,
+        http_client_insecure: reqwest::Client,
         stream_client: reqwest::Client,
+        stream_client_insecure: reqwest::Client,
+        proxy_client: reqwest::Client,
+        proxy_client_insecure: reqwest::Client,
+        proxy_auth_token: String,
         store_path: PathBuf,
         default_recordings_dir: PathBuf,
         initial_store: PersistedStore,
@@ -168,7 +181,12 @@ impl AppState {
 
         Arc::new(Self {
             http_client,
+            http_client_insecure,
             stream_client,
+            stream_client_insecure,
+            proxy_client,
+            proxy_client_insecure,
+            proxy_auth_token,
             store_path,
             default_recordings_dir,
             store: RwLock::new(initial_store),
@@ -190,6 +208,40 @@ impl AppState {
             series_req_tx,
             proxy_port,
         })
+    }
+
+    pub fn http_client_for(&self, allow_insecure_tls: bool) -> &reqwest::Client {
+        if allow_insecure_tls {
+            &self.http_client_insecure
+        } else {
+            &self.http_client
+        }
+    }
+
+    pub fn stream_client_for(&self, allow_insecure_tls: bool) -> &reqwest::Client {
+        if allow_insecure_tls {
+            &self.stream_client_insecure
+        } else {
+            &self.stream_client
+        }
+    }
+
+    pub fn proxy_client_for(&self, allow_insecure_tls: bool) -> &reqwest::Client {
+        if allow_insecure_tls {
+            &self.proxy_client_insecure
+        } else {
+            &self.proxy_client
+        }
+    }
+
+    pub async fn portal_allows_insecure(&self, portal_id: &str) -> bool {
+        let store = self.store.read().await;
+        store
+            .portals
+            .iter()
+            .find(|p| p.id == portal_id)
+            .map(|p| p.allow_insecure_tls)
+            .unwrap_or(false)
     }
 
     pub async fn clear_portal_caches(&self) {

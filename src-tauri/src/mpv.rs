@@ -1,4 +1,9 @@
+use crate::downloads::DownloadManager;
+use crate::security::{
+    validate_remote_http_url, validate_subtitle_path, validate_tracked_local_media_path,
+};
 use crate::stalker::MAG_USER_AGENT;
+use crate::state::AppState;
 use libloading::Library;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde::{Deserialize, Serialize};
@@ -145,8 +150,11 @@ impl LibMpvApi {
                     candidates.push(dir.join("resources").join("libmpv-2.dll"));
                 }
             }
-            candidates.push(PathBuf::from("libmpv-2.dll"));
-            candidates.push(PathBuf::from("mpv-2.dll"));
+            // In debug/dev builds only, allow loading the local repo DLL safely via absolute manifest path.
+            #[cfg(debug_assertions)]
+            {
+                candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("libmpv-2.dll"));
+            }
             candidates.push(PathBuf::from(r"C:\Program Files\mpv\libmpv-2.dll"));
             candidates.push(PathBuf::from(r"C:\Program Files (x86)\mpv\libmpv-2.dll"));
             candidates.push(PathBuf::from(r"C:\mpv\libmpv-2.dll"));
@@ -161,8 +169,6 @@ impl LibMpvApi {
                     candidates.push(dir.join("../Frameworks/libmpv.2.dylib"));
                 }
             }
-            candidates.push(PathBuf::from("libmpv.2.dylib"));
-            candidates.push(PathBuf::from("libmpv.dylib"));
             candidates.push(PathBuf::from("/opt/homebrew/lib/libmpv.2.dylib"));
             candidates.push(PathBuf::from("/usr/local/lib/libmpv.2.dylib"));
         }
@@ -175,8 +181,10 @@ impl LibMpvApi {
                     candidates.push(dir.join("libmpv.so"));
                 }
             }
-            candidates.push(PathBuf::from("libmpv.so.2"));
-            candidates.push(PathBuf::from("libmpv.so"));
+            candidates.push(PathBuf::from("/usr/lib/x86_64-linux-gnu/libmpv.so.2"));
+            candidates.push(PathBuf::from("/usr/lib64/libmpv.so.2"));
+            candidates.push(PathBuf::from("/usr/lib/libmpv.so.2"));
+            candidates.push(PathBuf::from("/usr/local/lib/libmpv.so.2"));
         }
 
         candidates
@@ -996,6 +1004,8 @@ async fn sync_and_emit_state(
 #[tauri::command]
 pub async fn mpv_play(
     app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    downloads: State<'_, Arc<DownloadManager>>,
     mpv: State<'_, Arc<MpvManager>>,
     url: String,
     start_secs: Option<f64>,
@@ -1005,6 +1015,46 @@ pub async fn mpv_play(
     if trimmed.is_empty() {
         return Err("Stream URL cannot be empty".to_string());
     }
+    if trimmed.starts_with('-') {
+        return Err("Stream target must not start with '-'".to_string());
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let validated_target = if lower.starts_with("http://") || lower.starts_with("https://") {
+        validate_remote_http_url(trimmed)?
+    } else if trimmed.contains("://") {
+        return Err("Disallowed URL scheme. Only http:// and https:// streams are supported.".to_string());
+    } else {
+        let (rec_dir, tracked_recordings) = {
+            let store = state.store.read().await;
+            let rec_dir = store
+                .settings
+                .recordings_dir
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| state.default_recordings_dir.clone());
+            let rec_paths: Vec<PathBuf> = store
+                .recordings
+                .iter()
+                .map(|r| PathBuf::from(&r.file_path))
+                .collect();
+            (rec_dir, rec_paths)
+        };
+        let dl_dir = rec_dir.join("Downloads");
+        let tracked_downloads: Vec<PathBuf> = downloads
+            .items
+            .lock()
+            .await
+            .iter()
+            .map(|d| PathBuf::from(&d.file_path))
+            .collect();
+        let mut tracked = tracked_recordings;
+        tracked.extend(tracked_downloads);
+        let canon = validate_tracked_local_media_path(trimmed, &[rec_dir, dl_dir], &tracked)?;
+        canon.to_string_lossy().to_string()
+    };
 
     if let Some(b) = bounds {
         if let Ok(mut guard) = mpv.bounds.lock() {
@@ -1032,7 +1082,7 @@ pub async fn mpv_play(
     }
 
     instance.set_property_flag("pause", false)?;
-    instance.command(&["loadfile", trimmed, "replace"])?;
+    instance.command(&["loadfile", &validated_target, "replace"])?;
     let _ = instance.set_property_flag("pause", false);
     let _ = mpv.playback_active_tx.send(true);
 
@@ -1133,12 +1183,10 @@ pub async fn mpv_load_subtitle(
     mpv: State<'_, Arc<MpvManager>>,
     path: String,
 ) -> Result<MpvPlaybackState, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("Subtitle path cannot be empty".to_string());
-    }
+    let safe_path = validate_subtitle_path(&path)?;
+    let safe_path_str = safe_path.to_string_lossy().to_string();
     let instance = mpv.get_active_instance()?;
-    instance.command(&["sub-add", trimmed, "select"])?;
+    instance.command(&["sub-add", &safe_path_str, "select"])?;
 
     Ok(sync_and_emit_state(&app, &mpv, &instance).await)
 }

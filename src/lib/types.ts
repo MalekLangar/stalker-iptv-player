@@ -33,15 +33,16 @@ export interface PortalProfile {
   portal_url: string;
   mac_address: string;
   username?: string | null;
-  password?: string | null;
+  has_password?: boolean;
   m3u_source?: string | null;
   xmltv_url?: string | null;
   epg_offset_minutes: number;
+  allow_insecure_tls?: boolean;
   stb_model: string | null;
-  sn: string | null;
-  device_id: string | null;
-  device_id2: string | null;
-  signature: string | null;
+  has_sn?: boolean;
+  has_device_id?: boolean;
+  has_device_id2?: boolean;
+  has_signature?: boolean;
   last_connected_at: number | null;
   account_info: AccountStatus | null;
 }
@@ -126,6 +127,7 @@ export interface PersistedStore {
   history: WatchHistoryItem[];
   recordings?: RecordingEntry[];
   category_prefs?: CategoryPref[];
+  has_parental_pin?: boolean;
   watch_progress?: WatchProgressEntry[];
 }
 

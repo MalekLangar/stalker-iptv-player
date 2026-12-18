@@ -4,6 +4,8 @@ pub mod m3u;
 pub mod models;
 pub mod mpv;
 pub mod proxy;
+pub mod secrets;
+pub mod security;
 pub mod stalker;
 pub mod state;
 pub mod storage;
@@ -13,9 +15,10 @@ pub mod xtream;
 use downloads::DownloadManager;
 use mpv::MpvManager;
 use proxy::start_streaming_proxy;
+use secrets::migrate_legacy_secrets;
+use security::{build_http_client, generate_random_hex_256};
 use state::AppState;
 use std::sync::Arc;
-use std::time::Duration;
 use storage::load_store;
 use tauri::Manager;
 
@@ -31,7 +34,8 @@ pub fn run() {
                 .app_data_dir()
                 .expect("Failed to resolve Tauri app_data_dir");
             let store_path = app_data_dir.join("stalker_pulse_store.json");
-            let initial_store = load_store(&store_path);
+            let mut initial_store = load_store(&store_path);
+            migrate_legacy_secrets(&mut initial_store, &store_path);
 
             let default_recordings_dir = app
                 .path()
@@ -40,29 +44,32 @@ pub fn run() {
                 .unwrap_or_else(|_| app_data_dir.clone())
                 .join("StalkerPulse");
 
-            let http_client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .danger_accept_invalid_certs(true)
-                .tcp_nodelay(true)
-                .pool_max_idle_per_host(6)
-                .build()
-                .expect("Failed to construct Reqwest HTTP client");
-
-            let stream_client = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(10))
-                .danger_accept_invalid_certs(true)
-                .redirect(reqwest::redirect::Policy::limited(10))
-                .tcp_nodelay(true)
-                .pool_max_idle_per_host(6)
-                .build()
-                .expect("Failed to construct Reqwest streaming client");
+            let http_client = build_http_client(false, true)
+                .expect("Failed to construct strict Reqwest HTTP client");
+            let http_client_insecure = build_http_client(true, true)
+                .expect("Failed to construct opt-in insecure Reqwest HTTP client");
+            let stream_client = build_http_client(false, true)
+                .expect("Failed to construct strict Reqwest streaming client");
+            let stream_client_insecure = build_http_client(true, true)
+                .expect("Failed to construct opt-in insecure Reqwest streaming client");
+            let proxy_client = build_http_client(false, false)
+                .expect("Failed to construct strict Reqwest proxy client");
+            let proxy_client_insecure = build_http_client(true, false)
+                .expect("Failed to construct opt-in insecure Reqwest proxy client");
+            let proxy_auth_token = generate_random_hex_256()
+                .expect("Failed to generate cryptographically secure proxy auth token");
 
             let (proxy_port, state_sender) = tauri::async_runtime::block_on(start_streaming_proxy())
                 .expect("Failed to start local streaming proxy");
 
             let shared_state = AppState::new(
                 http_client,
+                http_client_insecure,
                 stream_client,
+                stream_client_insecure,
+                proxy_client,
+                proxy_client_insecure,
+                proxy_auth_token,
                 store_path,
                 default_recordings_dir,
                 initial_store,

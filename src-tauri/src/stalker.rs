@@ -4,6 +4,7 @@ use crate::models::{
     SeasonItem,
 };
 use crate::proxy::percent_encode_component;
+use crate::security::{redact_url_for_log, read_response_text_limited, MAX_API_JSON_BYTES};
 use crate::state::ActiveSession;
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, COOKIE, REFERER, USER_AGENT};
@@ -233,7 +234,9 @@ pub async fn authenticate_portal(
             Ok(r) => {
                 let status_code = r.status().as_u16();
                 last_http_status = Some(status_code);
-                let body_text = r.text().await.unwrap_or_default();
+                let body_text = read_response_text_limited(r, MAX_API_JSON_BYTES)
+                    .await
+                    .unwrap_or_default();
 
                 if status_code == 200 {
                     any_http_200 = true;
@@ -396,7 +399,9 @@ pub async fn authenticate_portal(
         })?;
 
     let profile_http_status = profile_resp.status().as_u16();
-    let profile_text = profile_resp.text().await.unwrap_or_default();
+    let profile_text = read_response_text_limited(profile_resp, MAX_API_JSON_BYTES)
+        .await
+        .unwrap_or_default();
     let profile_raw_formatted = format_raw_body(&profile_text);
 
     let session = ActiveSession {
@@ -436,6 +441,7 @@ pub async fn authenticate_portal(
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string),
+        allow_insecure_tls: portal.allow_insecure_tls,
     };
 
     let parsed_profile = serde_json::from_str::<Value>(&profile_text).ok();
@@ -773,10 +779,9 @@ async fn stalker_get(
         .await
         .map_err(|e| StalkerError::Network(e.to_string()))?;
 
-    let text = resp
-        .text()
+    let text = read_response_text_limited(resp, MAX_API_JSON_BYTES)
         .await
-        .map_err(|e| StalkerError::Network(e.to_string()))?;
+        .map_err(StalkerError::Network)?;
 
     let json: Value = serde_json::from_str(&text)
         .map_err(|e| StalkerError::ParseError(format!("Invalid JSON: {e}")))?;
@@ -1321,8 +1326,7 @@ pub async fn refresh_portal_session(
         .await
         .map_err(|e| StalkerError::Network(format!("Session refresh handshake failed: {e}")))?;
 
-    let hs_text = hs_resp
-        .text()
+    let hs_text = read_response_text_limited(hs_resp, MAX_API_JSON_BYTES)
         .await
         .map_err(|e| StalkerError::Network(format!("Session refresh handshake read failed: {e}")))?;
     let hs_json: Value = serde_json::from_str(&hs_text)
@@ -1494,28 +1498,34 @@ async fn resolve_stream_link_attempt(
     {
         Ok(r) => r,
         Err(e) => {
+            #[cfg(debug_assertions)]
             eprintln!(
-                "[stalker create_link error] media_type={media_type} raw_cmd={cmd:?} err={e}"
+                "[stalker create_link error] media_type={media_type} raw_cmd={} err={e}",
+                redact_url_for_log(cmd)
             );
             return CreateLinkOutcome::Failed(StalkerError::Network(e.to_string()));
         }
     };
 
-    let text = match resp.text().await {
+    let text = match read_response_text_limited(resp, MAX_API_JSON_BYTES).await {
         Ok(t) => t,
         Err(e) => {
+            #[cfg(debug_assertions)]
             eprintln!(
-                "[stalker create_link read_error] media_type={media_type} raw_cmd={cmd:?} err={e}"
+                "[stalker create_link read_error] media_type={media_type} raw_cmd={} err={e}",
+                redact_url_for_log(cmd)
             );
-            return CreateLinkOutcome::Failed(StalkerError::Network(e.to_string()));
+            return CreateLinkOutcome::Failed(StalkerError::Network(e));
         }
     };
 
     let json: Value = match serde_json::from_str(&text) {
         Ok(v) => v,
         Err(e) => {
+            #[cfg(debug_assertions)]
             eprintln!(
-                "[stalker create_link parse_error] media_type={media_type} raw_cmd={cmd:?} body={text:?} err={e}"
+                "[stalker create_link parse_error] media_type={media_type} raw_cmd={} err={e}",
+                redact_url_for_log(cmd)
             );
             return CreateLinkOutcome::Failed(StalkerError::ParseError(format!(
                 "Invalid create_link JSON: {e}"
@@ -1524,7 +1534,11 @@ async fn resolve_stream_link_attempt(
     };
 
     let js = json.get("js").cloned().unwrap_or(Value::Null);
-    eprintln!("[stalker create_link] media_type={media_type} raw_cmd={cmd:?} raw_json={js}");
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[stalker create_link] media_type={media_type} raw_cmd={}",
+        redact_url_for_log(cmd)
+    );
 
     if js.is_null() || js.as_bool() == Some(false) {
         return CreateLinkOutcome::NeedsRefresh("create_link returned null/false".into());
@@ -1549,7 +1563,11 @@ async fn resolve_stream_link_attempt(
 
     if is_playable_url(&stripped) {
         let final_url = recover_empty_stream_param(&stripped, cmd, channel_id);
-        eprintln!("[stalker resolved_url] url={final_url:?}");
+        #[cfg(debug_assertions)]
+        eprintln!(
+            "[stalker resolved_url] url={}",
+            redact_url_for_log(&final_url)
+        );
         return CreateLinkOutcome::Resolved(final_url);
     }
 
@@ -1569,8 +1587,10 @@ pub async fn resolve_stream_link(
     {
         CreateLinkOutcome::Resolved(url) => Ok((url, None)),
         CreateLinkOutcome::NeedsRefresh(reason) => {
+            #[cfg(debug_assertions)]
             eprintln!(
-                "[stalker create_link refresh] reason={reason}; refreshing handshake + MAG250 get_profile"
+                "[stalker create_link refresh] reason={}; refreshing handshake + MAG250 get_profile",
+                redact_url_for_log(&reason)
             );
             let refreshed = refresh_portal_session(client, session).await?;
             match resolve_stream_link_attempt(
@@ -1971,6 +1991,7 @@ pub fn parse_seasons_from_js(
             });
         }
         if !data.is_empty() && seasons.is_empty() {
+            #[cfg(debug_assertions)]
             eprintln!(
                 "[series seasons parse_failed] media_type={media_type} first_item_keys=[{}]",
                 first_item_keys_summary(data)
@@ -2030,9 +2051,8 @@ pub async fn fetch_series_seasons(
 
     let js = first_js?;
     if js_is_empty_or_false(&js) {
-        eprintln!(
-            "[series seasons empty] series_id={series_id} tried=series,vod raw_js={js}"
-        );
+        #[cfg(debug_assertions)]
+        eprintln!("[series seasons empty] series_id={series_id} tried=series,vod");
         return Ok(Vec::new());
     }
 
@@ -2067,6 +2087,7 @@ pub async fn fetch_series_seasons(
     }
 
     let has_inline = seasons.iter().any(|s| !s.series.is_empty());
+    #[cfg(debug_assertions)]
     eprintln!(
         "[series seasons] series_id={series_id} type={chosen_type} count={} schema={}",
         seasons.len(),
@@ -2120,6 +2141,7 @@ pub fn parse_episodes_from_js(
             });
         }
         if !data.is_empty() && episodes.is_empty() {
+            #[cfg(debug_assertions)]
             eprintln!(
                 "[series episodes parse_failed] series_id={series_id} season_id={} first_item_keys=[{}]",
                 season.id,
@@ -2163,6 +2185,7 @@ pub async fn fetch_season_episodes(
     // Schema A: inline `series` array on the season object
     if !season.series.is_empty() {
         let eps = build_inline_episodes(series_id, season);
+        #[cfg(debug_assertions)]
         eprintln!(
             "[series episodes] series_id={series_id} season_id={} schema=SchemaA(inline) count={}",
             season.id,
@@ -2227,8 +2250,9 @@ pub async fn fetch_season_episodes(
 
     let js = first_js?;
     if js_is_empty_or_false(&js) {
+        #[cfg(debug_assertions)]
         eprintln!(
-            "[series episodes empty] series_id={series_id} season_id={} raw_js={js}",
+            "[series episodes empty] series_id={series_id} season_id={}",
             season.id
         );
         return Ok(Vec::new());
@@ -2269,6 +2293,7 @@ pub async fn fetch_season_episodes(
     } else {
         "SchemaB(2-level)"
     };
+    #[cfg(debug_assertions)]
     eprintln!(
         "[series episodes] series_id={series_id} season_id={} type={chosen_type} schema={schema_label} count={}",
         season.id,
@@ -2344,6 +2369,7 @@ pub async fn resolve_episode_stream_link(
                     if !file_cmd.is_empty() {
                         effective_cmd = file_cmd;
                     } else {
+                        #[cfg(debug_assertions)]
                         eprintln!(
                             "[series SchemaC lookup_empty_cmd] episode_id={} first_item_keys=[{}]",
                             episode.id,
@@ -2422,6 +2448,7 @@ pub async fn resolve_episode_stream_link(
         return Ok((direct_fallback, None));
     }
 
+    #[cfg(debug_assertions)]
     eprintln!(
         "[series create_link refresh] episode_id={}; refreshing session",
         episode.id

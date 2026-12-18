@@ -47,6 +47,13 @@
   let m3uSource = $state('');
   let xmltvUrl = $state('');
   let epgOffsetMinutes = $state(0);
+  let allowInsecureTls = $state(false);
+
+  let editingHasPassword = $state(false);
+  let editingHasSn = $state(false);
+  let editingHasDeviceId = $state(false);
+  let editingHasDeviceId2 = $state(false);
+  let editingHasSignature = $state(false);
 
   let showAdvancedStb = $state(false);
   let stbModel = $state('MAG250');
@@ -78,6 +85,12 @@
     m3uSource = '';
     xmltvUrl = '';
     epgOffsetMinutes = 0;
+    allowInsecureTls = false;
+    editingHasPassword = false;
+    editingHasSn = false;
+    editingHasDeviceId = false;
+    editingHasDeviceId2 = false;
+    editingHasSignature = false;
     stbModel = 'MAG250';
     sn = '';
     deviceId = '';
@@ -94,16 +107,30 @@
     portalUrl = p.portal_url;
     macAddress = p.mac_address || '00:1A:79:';
     username = p.username ?? '';
-    password = p.password ?? '';
+    // Credentials are stored in the OS keyring and never returned to the WebView.
+    // Leaving inputs blank preserves the existing saved credential on update.
+    password = '';
     m3uSource = p.m3u_source ?? p.portal_url;
     xmltvUrl = p.xmltv_url ?? '';
     epgOffsetMinutes = p.epg_offset_minutes;
+    allowInsecureTls = p.allow_insecure_tls ?? false;
+    editingHasPassword = Boolean(p.has_password);
+    editingHasSn = Boolean(p.has_sn);
+    editingHasDeviceId = Boolean(p.has_device_id);
+    editingHasDeviceId2 = Boolean(p.has_device_id2);
+    editingHasSignature = Boolean(p.has_signature);
     stbModel = p.stb_model ?? 'MAG250';
-    sn = p.sn ?? '';
-    deviceId = p.device_id ?? '';
-    deviceId2 = p.device_id2 ?? '';
-    signature = p.signature ?? '';
-    showAdvancedStb = Boolean(p.sn || p.device_id || p.device_id2 || p.signature || (p.stb_model && p.stb_model !== 'MAG250'));
+    sn = '';
+    deviceId = '';
+    deviceId2 = '';
+    signature = '';
+    showAdvancedStb = Boolean(
+      p.has_sn ||
+        p.has_device_id ||
+        p.has_device_id2 ||
+        p.has_signature ||
+        (p.stb_model && p.stb_model !== 'MAG250')
+    );
     formError = null;
   }
 
@@ -130,7 +157,8 @@
         return;
       }
     } else if (providerType === 'xtream') {
-      if (!portalUrl.trim() || !username.trim() || !password.trim()) {
+      const passwordMissing = !password.trim() && !(editingId && editingHasPassword);
+      if (!portalUrl.trim() || !username.trim() || passwordMissing) {
         formError = 'Server URL, Username, and Password are required for Xtream Codes.';
         return;
       }
@@ -150,15 +178,16 @@
         portalUrl: providerType === 'm3u' ? m3uSource : portalUrl,
         macAddress: providerType === 'stalker' ? macAddress : '',
         username: providerType === 'xtream' ? username : null,
-        password: providerType === 'xtream' ? password : null,
+        password: providerType === 'xtream' && password.trim() ? password : null,
         m3uSource: providerType === 'm3u' ? m3uSource : null,
         xmltvUrl: providerType === 'm3u' ? xmltvUrl : null,
         epgOffsetMinutes,
+        allowInsecureTls,
         stbModel,
-        sn,
-        deviceId,
-        deviceId2,
-        signature,
+        sn: sn.trim() ? sn : null,
+        deviceId: deviceId.trim() ? deviceId : null,
+        deviceId2: deviceId2.trim() ? deviceId2 : null,
+        signature: signature.trim() ? signature : null,
       });
 
       const nextList = editingId
@@ -362,6 +391,11 @@
                           </span>
                         {/if}
                         <span>EPG {formatOffsetLabel(portal.epg_offset_minutes)}</span>
+                        {#if portal.allow_insecure_tls}
+                          <span class="rounded bg-amber-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-amber-300">
+                            Insecure TLS
+                          </span>
+                        {/if}
                         {#if portal.account_info?.expires_at}
                           <span class="text-emerald-400">
                             Exp: {formatExpiryDisplay(portal.account_info.expires_at)}
@@ -538,8 +572,8 @@
                   id="p-pass"
                   type="password"
                   bind:value={password}
-                  placeholder="password"
-                  required
+                  placeholder={editingId && editingHasPassword ? 'Saved (leave blank to keep)' : 'password'}
+                  required={!(editingId && editingHasPassword)}
                   class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-sm text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
                 />
               </div>
@@ -634,7 +668,7 @@
                     id="p-sn"
                     type="text"
                     bind:value={sn}
-                    placeholder="e.g. 092014N012345"
+                    placeholder={editingId && editingHasSn ? 'Saved (leave blank to keep)' : 'e.g. 092014N012345'}
                     class="w-full rounded-lg border border-surface-700 bg-surface-900 px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-600 focus:border-accent-500 focus:outline-none"
                   />
                 </div>
@@ -648,7 +682,7 @@
                       id="p-dev1"
                       type="text"
                       bind:value={deviceId}
-                      placeholder="64-char hex ID"
+                      placeholder={editingId && editingHasDeviceId ? 'Saved (leave blank to keep)' : '64-char hex ID'}
                       class="w-full rounded-lg border border-surface-700 bg-surface-900 px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-600 focus:border-accent-500 focus:outline-none"
                     />
                   </div>
@@ -660,7 +694,7 @@
                       id="p-dev2"
                       type="text"
                       bind:value={deviceId2}
-                      placeholder="64-char hex ID 2"
+                      placeholder={editingId && editingHasDeviceId2 ? 'Saved (leave blank to keep)' : '64-char hex ID 2'}
                       class="w-full rounded-lg border border-surface-700 bg-surface-900 px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-600 focus:border-accent-500 focus:outline-none"
                     />
                   </div>
@@ -672,9 +706,9 @@
                   </label>
                   <input
                     id="p-sig"
-                    type="text"
+                    type="password"
                     bind:value={signature}
-                    placeholder="Hardware signature string"
+                    placeholder={editingId && editingHasSignature ? 'Saved (leave blank to keep)' : 'Hardware signature string'}
                     class="w-full rounded-lg border border-surface-700 bg-surface-900 px-2.5 py-1.5 font-mono text-xs text-white placeholder-slate-600 focus:border-accent-500 focus:outline-none"
                   />
                 </div>
@@ -682,6 +716,32 @@
             {/if}
           </div>
           {/if}
+
+          <div class="rounded-xl border border-surface-700/80 bg-surface-850/60 p-3">
+            <label class="flex cursor-pointer items-start gap-2.5">
+              <input
+                type="checkbox"
+                bind:checked={allowInsecureTls}
+                class="mt-0.5 h-4 w-4 accent-amber-500"
+              />
+              <span class="min-w-0 flex-1">
+                <span class="block text-xs font-semibold text-slate-200">
+                  Allow insecure HTTPS certificates (not recommended)
+                </span>
+                <span class="mt-0.5 block text-[11px] text-slate-400">
+                  Only enable for self-signed IPTV portals you explicitly trust. Disables TLS certificate verification for this portal only.
+                </span>
+              </span>
+            </label>
+            {#if allowInsecureTls}
+              <div class="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2 text-[11px] text-amber-200">
+                <AlertCircle class="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>
+                  Warning: HTTPS connections to this portal are vulnerable to interception or spoofing on untrusted networks.
+                </span>
+              </div>
+            {/if}
+          </div>
 
           <div class="flex items-center justify-end gap-2 pt-1">
             {#if editingId}

@@ -1,8 +1,9 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { getVersion } from '@tauri-apps/api/app';
+  import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { check, type Update } from '@tauri-apps/plugin-updater';
-  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download } from 'lucide-svelte';
+  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download, FolderOpen } from 'lucide-svelte';
   import { api, formatOffsetLabel } from '../api';
   import type { AppSettings, DefaultPlayer, PortalProfile, VlcStatus } from '../types';
   import PinModal from './PinModal.svelte';
@@ -40,6 +41,8 @@
   let pinEnabled = $state(false);
   let pinModalOpen = $state(false);
   let pinModalMode: 'set' | 'clear' = $state('set');
+  let verifyCurrentPinModalOpen = $state(false);
+  let verifiedCurrentPin: string | null = $state(null);
   let appVersion = $state('1.0.0');
   let checkingUpdates = $state(false);
   let saving = $state(false);
@@ -76,6 +79,28 @@
       onNotify(`Update check unavailable: ${err}`, true);
     } finally {
       checkingUpdates = false;
+    }
+  }
+
+  async function browseVlcExecutable() {
+    const selected = await openDialog({
+      multiple: false,
+      directory: false,
+      title: 'Select VLC Executable (vlc.exe / vlc)',
+    });
+    if (typeof selected === 'string' && selected.trim()) {
+      vlcCustomPath = selected.trim();
+    }
+  }
+
+  async function browseRecordingsDir() {
+    const selected = await openDialog({
+      multiple: false,
+      directory: true,
+      title: 'Select DVR Recordings Directory',
+    });
+    if (typeof selected === 'string' && selected.trim()) {
+      recordingsDir = selected.trim();
     }
   }
 
@@ -205,6 +230,15 @@
           />
           <button
             type="button"
+            onclick={browseVlcExecutable}
+            title="Browse for VLC executable"
+            class="flex items-center gap-1 rounded-xl border border-surface-700 bg-surface-850 px-3 text-xs font-medium text-slate-300 hover:text-white"
+          >
+            <FolderOpen class="h-4 w-4" />
+            <span>Browse</span>
+          </button>
+          <button
+            type="button"
             onclick={async () => (vlcStatus = await api.checkVlcStatus())}
             title="Re-detect VLC"
             class="rounded-xl border border-surface-700 bg-surface-850 px-3 text-slate-300 hover:text-white"
@@ -223,13 +257,24 @@
         <label for="rec-dir" class="mb-1 flex items-center gap-1.5 text-xs font-medium text-slate-300">
           <Disc class="h-3.5 w-3.5 text-rose-400" /> DVR Recordings Directory (Optional)
         </label>
-        <input
-          id="rec-dir"
-          type="text"
-          bind:value={recordingsDir}
-          placeholder="Default: OS Videos/StalkerPulse"
-          class="w-full rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
-        />
+        <div class="flex gap-2">
+          <input
+            id="rec-dir"
+            type="text"
+            bind:value={recordingsDir}
+            placeholder="Default: OS Videos/StalkerPulse"
+            class="flex-1 rounded-xl border border-surface-700 bg-surface-850 px-3 py-2 font-mono text-xs text-white placeholder-slate-500 focus:border-accent-500 focus:outline-none"
+          />
+          <button
+            type="button"
+            onclick={browseRecordingsDir}
+            title="Browse for recordings folder"
+            class="flex items-center gap-1 rounded-xl border border-surface-700 bg-surface-850 px-3 text-xs font-medium text-slate-300 hover:text-white"
+          >
+            <FolderOpen class="h-4 w-4" />
+            <span>Browse</span>
+          </button>
+        </div>
       </div>
 
       <div class="flex justify-end">
@@ -299,8 +344,14 @@
         <button
           type="button"
           onclick={() => {
-            pinModalMode = 'set';
-            pinModalOpen = true;
+            if (pinEnabled) {
+              verifiedCurrentPin = null;
+              verifyCurrentPinModalOpen = true;
+            } else {
+              verifiedCurrentPin = null;
+              pinModalMode = 'set';
+              pinModalOpen = true;
+            }
           }}
           class="rounded-xl bg-accent-500 px-3.5 py-2 text-xs font-semibold text-white hover:bg-accent-400"
         >
@@ -349,15 +400,36 @@
 </div>
 
 <PinModal
+  open={verifyCurrentPinModalOpen}
+  mode="verify"
+  title="Verify Current PIN"
+  subtitle="Enter your current 4-digit PIN before setting a new one."
+  onClose={() => (verifyCurrentPinModalOpen = false)}
+  onSubmit={async (pin) => {
+    const ok = await api.verifyParentalPin(pin);
+    if (ok) {
+      verifiedCurrentPin = pin;
+      pinModalMode = 'set';
+      pinModalOpen = true;
+    }
+    return ok;
+  }}
+/>
+
+<PinModal
   open={pinModalOpen}
   mode={pinModalMode}
-  title={pinModalMode === 'set' ? 'Set Parental PIN' : 'Remove Parental PIN'}
-  onClose={() => (pinModalOpen = false)}
+  title={pinModalMode === 'set' ? (pinEnabled ? 'Set New Parental PIN' : 'Set Parental PIN') : 'Remove Parental PIN'}
+  onClose={() => {
+    pinModalOpen = false;
+    verifiedCurrentPin = null;
+  }}
   onSubmit={async (pin) => {
     if (pinModalMode === 'set') {
-      await api.setParentalPin(pin);
+      await api.setParentalPin(pin, verifiedCurrentPin);
+      verifiedCurrentPin = null;
       pinEnabled = true;
-      onNotify('Parental PIN enabled');
+      onNotify('Parental PIN updated');
       return true;
     } else {
       const ok = await api.clearParentalPin(pin);

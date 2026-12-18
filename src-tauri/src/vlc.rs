@@ -1,3 +1,4 @@
+use crate::security::{redact_url_for_log, validate_remote_http_url, validate_vlc_custom_path};
 use crate::stalker::MAG_USER_AGENT;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -99,8 +100,10 @@ pub fn detect_mpv_executable() -> Option<String> {
 pub fn resolve_vlc_path(custom_path: Option<&str>) -> Option<String> {
     if let Some(custom) = custom_path {
         let trimmed = custom.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).exists() {
-            return Some(trimmed.to_string());
+        if !trimmed.is_empty() {
+            if let Ok(canon) = validate_vlc_custom_path(trimmed) {
+                return Some(canon.to_string_lossy().to_string());
+            }
         }
     }
     detect_vlc_executable()
@@ -125,6 +128,32 @@ pub fn normalize_portal_referer(raw: &str) -> String {
     format!("{trimmed}/c/")
 }
 
+fn validate_player_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return Err("Player target cannot be empty.".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Player target must not start with '-'.".to_string());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return validate_remote_http_url(trimmed);
+    }
+    if trimmed.contains("://") {
+        return Err("Unsupported media URL scheme. Only http:// and https:// are allowed.".to_string());
+    }
+    let canon = std::fs::canonicalize(trimmed)
+        .map_err(|_| "Local media file does not exist or cannot be accessed.".to_string())?;
+    if !canon.is_file() {
+        return Err("Local media target must be a regular file.".to_string());
+    }
+    if !crate::security::has_allowed_extension(&canon, crate::security::ALLOWED_MEDIA_EXTENSIONS) {
+        return Err("Unsupported local media file extension.".to_string());
+    }
+    Ok(canon.to_string_lossy().to_string())
+}
+
 pub fn spawn_vlc_detached(
     vlc_bin: &str,
     stream_url: &str,
@@ -132,13 +161,11 @@ pub fn spawn_vlc_detached(
     title: &str,
     start_time_secs: Option<u64>,
 ) -> Result<(), String> {
+    let safe_target = validate_player_target(stream_url)?;
     let sanitized_title = title.replace(['\n', '\r'], " ").trim().to_string();
     let normalized_referer = normalize_portal_referer(referer_url);
     let mut cmd = Command::new(vlc_bin);
-    let mut args = vec![
-        stream_url.to_string(),
-        format!("--http-user-agent={MAG_USER_AGENT}"),
-    ];
+    let mut args = vec![format!("--http-user-agent={MAG_USER_AGENT}")];
     if !normalized_referer.is_empty() {
         args.push(format!("--http-referrer={normalized_referer}"));
     }
@@ -149,8 +176,14 @@ pub fn spawn_vlc_detached(
     if !sanitized_title.is_empty() {
         args.push(format!("--meta-title={sanitized_title}"));
     }
+    args.push("--".to_string());
+    args.push(safe_target.clone());
 
-    eprintln!("[vlc spawn] bin={vlc_bin:?} args={args:?}");
+    #[cfg(debug_assertions)]
+    eprintln!(
+        "[vlc spawn] bin={vlc_bin:?} target={}",
+        redact_url_for_log(&safe_target)
+    );
 
     for arg in &args {
         cmd.arg(arg);
@@ -179,11 +212,11 @@ pub fn spawn_mpv_detached(
     title: &str,
     start_time_secs: Option<u64>,
 ) -> Result<(), String> {
+    let safe_target = validate_player_target(stream_url)?;
     let sanitized_title = title.replace(['\n', '\r'], " ").trim().to_string();
     let normalized_referer = normalize_portal_referer(referer_url);
     let mut cmd = Command::new(mpv_bin);
     let mut args = vec![
-        stream_url.to_string(),
         "--hwdec=auto-safe".to_string(),
         format!("--user-agent={MAG_USER_AGENT}"),
     ];
@@ -196,6 +229,8 @@ pub fn spawn_mpv_detached(
     if !sanitized_title.is_empty() {
         args.push(format!("--force-media-title={sanitized_title}"));
     }
+    args.push("--".to_string());
+    args.push(safe_target);
 
     for arg in &args {
         cmd.arg(arg);

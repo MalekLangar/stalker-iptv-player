@@ -1,7 +1,9 @@
 use crate::models::{EpisodeItem, ProviderType};
 use crate::mpv::MpvManager;
+use crate::security::{validate_recordings_dir, validate_remote_http_url};
 use crate::stalker::{resolve_episode_stream_link, resolve_stream_link, MAG_USER_AGENT};
 use crate::state::AppState;
+use crate::storage::{restrict_dir_permissions, restrict_file_permissions};
 use crate::vlc::normalize_portal_referer;
 use chrono::Utc;
 use futures_util::StreamExt;
@@ -137,6 +139,7 @@ fn load_registry(path: &Path) -> Vec<DownloadItem> {
     if !path.exists() {
         return Vec::new();
     }
+    restrict_file_permissions(path);
     match std::fs::read_to_string(path) {
         Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
         Err(_) => Vec::new(),
@@ -146,12 +149,15 @@ fn load_registry(path: &Path) -> Vec<DownloadItem> {
 fn save_registry(path: &Path, items: &[DownloadItem]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Failed to create downloads dir: {e}"))?;
+        restrict_dir_permissions(parent);
     }
     let tmp_path = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(items)
         .map_err(|e| format!("Failed to serialize downloads: {e}"))?;
     std::fs::write(&tmp_path, serialized).map_err(|e| format!("Failed to write downloads: {e}"))?;
+    restrict_file_permissions(&tmp_path);
     std::fs::rename(&tmp_path, path).map_err(|e| format!("Failed to commit downloads: {e}"))?;
+    restrict_file_permissions(path);
     Ok(())
 }
 
@@ -228,7 +234,10 @@ async fn resolve_downloads_base_dir(state: &AppState) -> PathBuf {
     let base = if let Some(dir) = custom {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
-            PathBuf::from(trimmed)
+            match validate_recordings_dir(trimmed) {
+                Ok(safe) => safe,
+                Err(_) => state.default_recordings_dir.clone(),
+            }
         } else {
             state.default_recordings_dir.clone()
         }
@@ -241,11 +250,13 @@ async fn resolve_downloads_base_dir(state: &AppState) -> PathBuf {
 async fn resolve_fresh_stream_url(
     state: &AppState,
     item: &DownloadItem,
-) -> Result<(String, Option<(String, String, String)>), String> {
+) -> Result<(String, Option<(String, String, String)>, bool), String> {
     let session_opt = state.session.read().await.clone();
+    let allow_insecure = state.portal_allows_insecure(&item.source_id).await;
 
     if let Some(mut sess) = session_opt {
         if sess.portal_id == item.source_id {
+            let api_client = state.http_client_for(sess.allow_insecure_tls);
             if sess.provider_type == ProviderType::Stalker {
                 let resolved = if item.media_type == "episode" {
                     let ep = item.episode_meta.clone().unwrap_or_else(|| EpisodeItem {
@@ -262,12 +273,12 @@ async fn resolve_fresh_stream_url(
                         uses_inline_series: false,
                         media_type: "series".to_string(),
                     });
-                    resolve_episode_stream_link(&state.http_client, &sess, &ep)
+                    resolve_episode_stream_link(api_client, &sess, &ep)
                         .await
                         .map_err(|e| e.to_string())?
                 } else {
                     resolve_stream_link(
-                        &state.http_client,
+                        api_client,
                         &sess,
                         "vod",
                         &item.stream_cmd_or_url,
@@ -282,23 +293,27 @@ async fn resolve_fresh_stream_url(
                     *state.session.write().await = Some(new_sess.clone());
                     sess = new_sess;
                 }
+                let safe_url = validate_remote_http_url(&resolved.0)?;
                 return Ok((
-                    resolved.0,
+                    safe_url,
                     Some((
                         sess.mac_address,
                         sess.token,
                         normalize_portal_referer(&sess.referer_url),
                     )),
+                    sess.allow_insecure_tls,
                 ));
             }
 
+            let safe_url = validate_remote_http_url(&item.stream_cmd_or_url)?;
             return Ok((
-                item.stream_cmd_or_url.clone(),
+                safe_url,
                 Some((
                     sess.mac_address,
                     sess.token,
                     normalize_portal_referer(&sess.referer_url),
                 )),
+                sess.allow_insecure_tls,
             ));
         }
     }
@@ -306,7 +321,8 @@ async fn resolve_fresh_stream_url(
     if item.stream_cmd_or_url.starts_with("http://")
         || item.stream_cmd_or_url.starts_with("https://")
     {
-        return Ok((item.stream_cmd_or_url.clone(), None));
+        let safe_url = validate_remote_http_url(&item.stream_cmd_or_url)?;
+        return Ok((safe_url, None, allow_insecure));
     }
 
     Err("Connect to the source portal to resolve this download URL.".to_string())
@@ -473,7 +489,7 @@ fn spawn_download_worker(
             },
         );
 
-        let (resolved_url, auth_ctx) = tokio::select! {
+        let (resolved_url, auth_ctx, allow_insecure) = tokio::select! {
             res = resolve_fresh_stream_url(&state, &item) => match res {
                 Ok(v) => v,
                 Err(err) => {
@@ -525,7 +541,10 @@ fn spawn_download_worker(
             .map(|m| m.len())
             .unwrap_or(0);
 
-        let mut req = state.stream_client.get(&resolved_url).header(USER_AGENT, MAG_USER_AGENT);
+        let mut req = state
+            .stream_client_for(allow_insecure)
+            .get(&resolved_url)
+            .header(USER_AGENT, MAG_USER_AGENT);
         if let Some((mac, token, referer)) = auth_ctx {
             if !referer.is_empty() {
                 req = req.header(REFERER, referer);

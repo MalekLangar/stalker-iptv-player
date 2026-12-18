@@ -61,25 +61,102 @@ pub struct PortalProfile {
     pub mac_address: String,
     #[serde(default)]
     pub username: Option<String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
     #[serde(default)]
     pub m3u_source: Option<String>,
     #[serde(default)]
     pub xmltv_url: Option<String>,
     pub epg_offset_minutes: i32,
     #[serde(default)]
-    pub stb_model: Option<String>,
+    pub allow_insecure_tls: bool,
     #[serde(default)]
+    pub stb_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sn: Option<String>,
     #[serde(default)]
+    pub has_sn: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     #[serde(default)]
+    pub has_device_id: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_id2: Option<String>,
     #[serde(default)]
+    pub has_device_id2: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signature: Option<String>,
+    #[serde(default)]
+    pub has_signature: bool,
     pub last_connected_at: Option<i64>,
     pub account_info: Option<AccountStatus>,
+}
+
+/// Redacted IPC representation of `PortalProfile` that never exposes credentials,
+/// signatures, or hardware identifiers to the WebView.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortalProfileDto {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub provider_type: ProviderType,
+    pub portal_url: String,
+    #[serde(default)]
+    pub mac_address: String,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub m3u_source: Option<String>,
+    #[serde(default)]
+    pub xmltv_url: Option<String>,
+    pub epg_offset_minutes: i32,
+    #[serde(default)]
+    pub allow_insecure_tls: bool,
+    #[serde(default)]
+    pub stb_model: Option<String>,
+    #[serde(default)]
+    pub has_sn: bool,
+    #[serde(default)]
+    pub has_device_id: bool,
+    #[serde(default)]
+    pub has_device_id2: bool,
+    #[serde(default)]
+    pub has_signature: bool,
+    pub last_connected_at: Option<i64>,
+    pub account_info: Option<AccountStatus>,
+}
+
+impl From<&PortalProfile> for PortalProfileDto {
+    fn from(p: &PortalProfile) -> Self {
+        Self {
+            id: p.id.clone(),
+            name: p.name.clone(),
+            provider_type: p.provider_type,
+            portal_url: p.portal_url.clone(),
+            mac_address: p.mac_address.clone(),
+            username: p.username.clone(),
+            has_password: p.has_password
+                || p.password.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            m3u_source: p.m3u_source.clone(),
+            xmltv_url: p.xmltv_url.clone(),
+            epg_offset_minutes: p.epg_offset_minutes,
+            allow_insecure_tls: p.allow_insecure_tls,
+            stb_model: p.stb_model.clone(),
+            has_sn: p.has_sn || p.sn.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            has_device_id: p.has_device_id
+                || p.device_id.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            has_device_id2: p.has_device_id2
+                || p.device_id2.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            has_signature: p.has_signature
+                || p.signature.as_deref().map(|s| !s.is_empty()).unwrap_or(false),
+            last_connected_at: p.last_connected_at,
+            account_info: p.account_info.clone(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -227,7 +304,50 @@ pub struct PersistedStore {
     #[serde(default)]
     pub parental_pin_salt: Option<String>,
     #[serde(default)]
+    pub pin_failed_attempts: u32,
+    #[serde(default)]
+    pub pin_lockout_until_ts: i64,
+    #[serde(default)]
     pub watch_progress: Vec<WatchProgressEntry>,
+}
+
+/// Redacted IPC representation of `PersistedStore` sent to the WebView.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PersistedStoreDto {
+    pub portals: Vec<PortalProfileDto>,
+    pub active_portal_id: Option<String>,
+    pub settings: AppSettings,
+    pub favorites: Vec<FavoriteItem>,
+    pub history: Vec<WatchHistoryItem>,
+    #[serde(default)]
+    pub recordings: Vec<RecordingEntry>,
+    #[serde(default)]
+    pub category_prefs: Vec<CategoryPref>,
+    #[serde(default)]
+    pub has_parental_pin: bool,
+    #[serde(default)]
+    pub watch_progress: Vec<WatchProgressEntry>,
+}
+
+impl From<&PersistedStore> for PersistedStoreDto {
+    fn from(s: &PersistedStore) -> Self {
+        Self {
+            portals: s.portals.iter().map(PortalProfileDto::from).collect(),
+            active_portal_id: s.active_portal_id.clone(),
+            settings: s.settings.clone(),
+            favorites: s.favorites.clone(),
+            history: s.history.clone(),
+            recordings: s.recordings.clone(),
+            category_prefs: s.category_prefs.clone(),
+            has_parental_pin: s.parental_pin_hash.is_some()
+                && (s.parental_pin_salt.is_some()
+                    || s.parental_pin_hash
+                        .as_deref()
+                        .map(|h| h.starts_with("$argon2"))
+                        .unwrap_or(false)),
+            watch_progress: s.watch_progress.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

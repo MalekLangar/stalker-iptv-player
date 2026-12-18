@@ -2,6 +2,7 @@ use crate::models::{
     AccountStatus, CategoryItem, ChannelItem, ConnectionDiagnostic, EpisodeItem, MediaItem,
     PortalProfile, ProviderType, RawEpgEvent, SeasonItem,
 };
+use crate::security::{read_response_bytes_limited, read_response_text_limited, MAX_API_JSON_BYTES};
 use crate::state::ActiveSession;
 use chrono::{DateTime, NaiveDateTime};
 use serde_json::Value;
@@ -187,7 +188,9 @@ pub async fn authenticate_xtream(
         })?;
 
     let status_code = resp.status().as_u16();
-    let body = resp.text().await.unwrap_or_default();
+    let body = read_response_text_limited(resp, MAX_API_JSON_BYTES)
+        .await
+        .unwrap_or_default();
 
     if status_code >= 400 {
         return Err(diag_error(
@@ -247,6 +250,7 @@ pub async fn authenticate_xtream(
         device_id: None,
         device_id2: None,
         signature: None,
+        allow_insecure_tls: portal.allow_insecure_tls,
     };
 
     let account = AccountStatus {
@@ -292,8 +296,11 @@ async fn xtream_api_get(
         return Err(format!("Xtream HTTP {} for {action}", resp.status()));
     }
 
-    resp.json::<Value>()
+    let bytes = read_response_bytes_limited(resp, MAX_API_JSON_BYTES)
         .await
+        .map_err(|e| format!("Failed to read Xtream response ({action}): {e}"))?;
+
+    serde_json::from_slice::<Value>(&bytes)
         .map_err(|e| format!("Failed to parse Xtream JSON ({action}): {e}"))
 }
 
