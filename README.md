@@ -6,6 +6,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/MalekLangar/stalker-iptv-player?style=flat-square&color=blue)](https://github.com/MalekLangar/stalker-iptv-player/releases/latest)
 [![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078D6?style=flat-square&logo=windows)](https://github.com/MalekLangar/stalker-iptv-player/releases/latest)
+![Microsoft Store](https://img.shields.io/badge/Microsoft%20Store-Available-00A4EF?style=flat-square)
 [![Built with Tauri v2](https://img.shields.io/badge/Tauri-v2-24C8D8?style=flat-square&logo=tauri)](https://v2.tauri.app/)
 [![Svelte 5](https://img.shields.io/badge/Svelte-5-FF3E00?style=flat-square&logo=svelte)](https://svelte.dev/)
 [![Rust](https://img.shields.io/badge/Rust-Backend-000000?style=flat-square&logo=rust)](https://www.rust-lang.org/)
@@ -16,7 +17,15 @@
 
 ## Overview
 
-**Stalker Pulse** is a lightweight desktop IPTV player designed for speed, stream resilience, and power-user control. Powered by a local Rust stream relay, an embedded hardware-accelerated `libmpv` playback engine, and a reactive Svelte 5 interface, it seamlessly connects to **Stalker / Ministra portals**, **Xtream Codes APIs**, and **M3U / M3U8 playlists**—with offline VOD/Series downloads and one-click external **VLC** or **mpv** support.
+**Stalker Pulse** is a lightweight desktop IPTV player designed for speed, stream resilience, and power-user control. Powered by a local Rust stream relay, an embedded hardware-accelerated `libmpv` playback engine, and a reactive Svelte 5 interface, it connects seamlessly to **Stalker / Ministra portals**, **Xtream Codes APIs**, and **M3U / M3U8 playlists**—with offline VOD/Series downloads and one-click external **VLC** or **mpv** support.
+
+---
+
+## What's New in v1.2.1
+
+- **Security Hardening:** Completed a 10-point security audit and applied targeted security remediations across the application.
+- **Microsoft Store Distribution:** Stalker Pulse is now available on the Microsoft Store as a packaged `.msix` app with no Windows SmartScreen warnings.
+- **Signed Release Pipeline:** Freshly signed Windows updater artifacts (`1.2.1`) and manifest (`latest.json`) for standalone GitHub installations.
 
 ---
 
@@ -35,23 +44,31 @@
 - **One-Click DVR Recording:** Record live TV broadcasts directly to `.ts` files through the Rust relay with a live duration timer, real-time file size counter, and a built-in **Recordings & Downloads Manager**.
 - **Continue Watching & Episode Tracking:** Automatically track playback progress on VOD movies and Series episodes, display watched badges, and resume directly from your saved timestamp.
 
-### Organization, Diagnostics & Updates
+### Security, Organization & Diagnostics
+- **Hardened Security Baseline:** Audited and remediated across 10 targeted security checks.
 - **Favorites, Category Manager & Parental PIN:** Pin favorite channels, movies, and shows; hide or reorder cluttered categories; and lock restricted categories behind a 4-digit PIN.
 - **Portal Health & Account Drawer:** Inspect real subscription expiration dates, active/max connection limits, and run a one-click connection and player diagnostic check.
-- **In-App Auto-Updater:** Check for, download, and install cryptographically signed updates directly inside the application.
+- **Cryptographically Signed Auto-Updater:** Standalone GitHub builds check for, download, and install signed updates directly inside the application.
 
 ---
 
 ## Installation
 
-### 1. Download Stalker Pulse
+Choose **one** distribution channel below. Both include the full app, but they update independently.
+
+### Option 1: Microsoft Store *(Recommended)*
+- Open the **Microsoft Store** on Windows and search for **StalkerPulse IPTV**.
+- Installs as a signed `.msix` package with **no SmartScreen warnings**.
+- Updates are delivered automatically through the Microsoft Store (separate from the GitHub in-app updater).
+
+### Option 2: GitHub Releases *(Standalone Installer)*
 1. Go to the [Latest Release](https://github.com/MalekLangar/stalker-iptv-player/releases/latest) page.
-2. Download the Windows installer (`StalkerPulse.IPTV_1.2.0_x64-setup.exe` or `.msi`) under **Assets**.
-3. Run the installer to install Stalker Pulse.
+2. Download the Windows installer (`StalkerPulse.IPTV_1.2.1_x64-setup.exe` or `.msi`) under **Assets**.
+3. Run the installer to install or manually upgrade Stalker Pulse.
 
-> **Windows SmartScreen Notice:** Because this release is not signed with a commercial EV code-signing certificate, Windows SmartScreen may display an *"Unknown publisher"* prompt. Click **More info → Run anyway** to proceed.
+> **Windows SmartScreen Notice:** Because the standalone GitHub release is not signed with a commercial EV code-signing certificate, Windows SmartScreen may display an *"Unknown publisher"* prompt. Click **More info → Run anyway** to proceed.
 
-### 2. External Media Players *(Optional)*
+### External Media Players *(Optional)*
 Stalker Pulse includes a built-in hardware-accelerated `libmpv` player out of the box, and also supports launching streams in external desktop players if preferred:
 - [VLC Media Player](https://www.videolan.org/)
 - [mpv](https://mpv.io/)
@@ -92,6 +109,8 @@ npm run tauri build
 
 Compiled installers are generated inside `src-tauri/target/release/bundle/`.
 
+> **Note on Signed Builds:** Production builds with updater artifact signing enabled require `TAURI_SIGNING_PRIVATE_KEY` (and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` if encrypted) set in your terminal environment. For local personal builds, disable `bundle.createUpdaterArtifacts` in `src-tauri/tauri.conf.json`.
+
 ---
 
 ## Roadmap
@@ -99,7 +118,9 @@ Compiled installers are generated inside `src-tauri/target/release/bundle/`.
 - [x] **Embedded `libmpv` Built-In Player:** Native, hardware-accelerated video playback rendered directly inside the main window via `libmpv` with overlay controls and `.srt` subtitle support.
 - [x] **Stream Watchdog & Auto-Failover:** Automatic stream freeze recovery and exponential-backoff reconnection.
 - [x] **Offline VOD & Whole-Season Download Manager:** Sequential, connection-safe movie and season downloads with `.part` resume and batch queue controls.
-- [ ] **Microsoft Store & `winget` Release:** Official Microsoft Store `.msix` distribution (with zero SmartScreen warnings) alongside Windows Package Manager (`winget`) support.
+- [x] **10-Point Security Audit & Hardening:** Completed security review and remediation pass shipped in `v1.2.1`.
+- [x] **Microsoft Store (`.msix`) Release:** Published on the Microsoft Store with zero SmartScreen warnings.
+- [ ] **Windows Package Manager (`winget`) Release:** Official `winget` manifest support.
 - [ ] **Scheduled EPG Recordings & `.mp4` Remux:** Schedule future recordings from the EPG with optional `ffmpeg` remuxing.
 - [ ] **Global Command Palette (`Ctrl+K`):** Unified fuzzy search across Live TV, VOD, Series, EPG schedules, and quick actions.
 - [ ] **Multi-View / Sports Wall:** Tile 2 to 4 simultaneous streams in a grid.
