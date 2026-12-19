@@ -8,7 +8,7 @@
   <Identity
     Name="MalekLangar.StalkerPulseIPTV"
     Publisher="CN=0778C4A7-6D27-486D-815F-9233287A6928"
-    Version="1.1.0.0"
+    Version="1.2.1.0"
     ProcessorArchitecture="x64" />
 
   <Properties>
