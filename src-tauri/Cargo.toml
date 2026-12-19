@@ -1,6 +1,6 @@
 [package]
 name = "stalker-pulse"
-version = "1.2.0"
+version = "1.2.1"
 description = "Low-memory cross-platform Stalker / Ministra IPTV desktop client"
 authors = ["StalkerPulse"]
 edition = "2021"
