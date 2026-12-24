@@ -20,6 +20,7 @@
     Lock,
     Unlock,
     Sparkles,
+    GitMerge,
   } from 'lucide-svelte';
   import {
     api,
@@ -47,6 +48,7 @@
   import VirtualList from './VirtualList.svelte';
   import MiniPlayer from './MiniPlayer.svelte';
   import CategoryManagerModal from './CategoryManagerModal.svelte';
+  import DuplicateReviewModal from './DuplicateReviewModal.svelte';
   import PinModal from './PinModal.svelte';
 
   interface Props {
@@ -74,6 +76,8 @@
   let pendingUnlockCatId: string | null = $state(null);
   let pinModalOpen = $state(false);
   let catManagerOpen = $state(false);
+  let dupReviewOpen = $state(false);
+  let pendingDupCount = $state(0);
   let favoritesOnly = $state(false);
   let smartCollections: SmartCollection[] = $state([]);
   let activeSmartCollectionId: string | null = $state(null);
@@ -104,6 +108,8 @@
   let miniPlayerBackupUrls: string[] = $state([]);
   let miniPlayerTitle = $state('');
   let activeLiveChannel: ChannelItem | null = $state(null);
+  let activeLiveProviderId = $state('');
+  let activeFailoverTriedIds: string[] = [];
   let playbackBusy = $state(false);
   let copyingUrl = $state(false);
   let activeRecording: RecordingEntry | null = $state(null);
@@ -243,6 +249,9 @@
         }),
         api.listSmartCollections().then((cols) => {
           if (seq === requestId) smartCollections = cols;
+        }).catch(() => {}),
+        api.listMatchCandidates({ statusFilter: 'pending', limit: 200 }).then((cands) => {
+          if (seq === requestId) pendingDupCount = cands.length;
         }).catch(() => {}),
         fetchLivePage(1, true, seq, '*', ''),
       ]);
@@ -478,6 +487,8 @@
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
         activeLiveChannel = ch;
+        activeLiveProviderId = portal.id;
+        activeFailoverTriedIds = [];
         miniPlayerTitle = res.title;
         miniPlayerBackupUrls =
           res.direct_url && res.direct_url !== res.proxy_url ? [res.direct_url] : [];
@@ -760,6 +771,21 @@
           class="rounded-lg border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:text-white"
         >
           <SlidersHorizontal class="h-3.5 w-3.5" />
+        </button>
+        <button
+          type="button"
+          onclick={() => (dupReviewOpen = true)}
+          title="Review Possible Duplicates"
+          class="relative rounded-lg border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:border-accent-500/50 hover:text-white"
+        >
+          <GitMerge class="h-3.5 w-3.5" />
+          {#if pendingDupCount > 0}
+            <span
+              class="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 font-mono text-[9px] font-bold text-surface-950"
+            >
+              {pendingDupCount > 99 ? '99+' : pendingDupCount}
+            </span>
+          {/if}
         </button>
         {#if pinEnabled && pinUnlocked}
           <button
@@ -1046,6 +1072,7 @@
           title={miniPlayerTitle}
           onRefreshStreamUrl={async () => {
             if (!activeLiveChannel) return null;
+            if (activeLiveProviderId && activeLiveProviderId !== portal.id) return null;
             try {
               const res = await api.playMedia({
                 mediaType: 'itv',
@@ -1064,11 +1091,52 @@
               return null;
             }
           }}
+          onAttemptFailover={async (errorMsg) => {
+            if (!activeLiveChannel) return null;
+            const currentPid = activeLiveProviderId || portal.id;
+            const currentKey = `${currentPid}::${activeLiveChannel.id}`;
+            if (!activeFailoverTriedIds.includes(currentKey)) {
+              activeFailoverTriedIds = [...activeFailoverTriedIds, currentKey];
+            }
+            const switched = await api.failoverSwitchChannel({
+              providerId: currentPid,
+              remoteId: activeLiveChannel.id,
+              triedProviderChannelIds: activeFailoverTriedIds,
+              errorMsg,
+            });
+            if (!switched) return null;
+            activeFailoverTriedIds = [
+              ...activeFailoverTriedIds,
+              switched.to_provider_channel_id,
+            ];
+            activeLiveProviderId = switched.to_provider_id;
+            activeLiveChannel = {
+              id: switched.to_remote_id,
+              number: '',
+              name: switched.to_raw_name,
+              logo: activeLiveChannel.logo,
+              category_id: activeLiveChannel.category_id,
+              cmd: switched.to_cmd,
+              has_archive: false,
+              archive_duration_hours: null,
+            };
+            miniPlayerTitle = `${switched.to_raw_name} (${switched.to_provider_name})`;
+            return {
+              url: switched.to_proxy_url,
+              backupUrls:
+                switched.to_direct_url && switched.to_direct_url !== switched.to_proxy_url
+                  ? [switched.to_direct_url]
+                  : [],
+              title: miniPlayerTitle,
+            };
+          }}
           onOpenInVlc={() => selectedChannel && handlePlayChannel(selectedChannel, true)}
           onClose={() => {
             miniPlayerStreamUrl = null;
             miniPlayerBackupUrls = [];
             activeLiveChannel = null;
+            activeLiveProviderId = '';
+            activeFailoverTriedIds = [];
           }}
         />
       </div>
@@ -1267,6 +1335,13 @@
   {pinEnabled}
   onClose={() => (catManagerOpen = false)}
   onSaved={(next) => (categoryPrefs = next)}
+/>
+
+<DuplicateReviewModal
+  open={dupReviewOpen}
+  onClose={() => (dupReviewOpen = false)}
+  {onNotify}
+  onPendingCountChange={(count) => (pendingDupCount = count)}
 />
 
 <PinModal

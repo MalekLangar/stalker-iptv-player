@@ -1,3 +1,4 @@
+use crate::channel_normalizer::normalize_channel;
 use crate::models::{ChannelItem, ProviderType};
 use crate::smart_collections::seed_builtin_collections;
 use chrono::Utc;
@@ -61,6 +62,7 @@ impl CatalogDb {
             .map_err(|e| format!("Failed to open catalog DB at {}: {e}", path.display()))?;
         init_connection(&conn, true)?;
         init_schema(&conn)?;
+        migrate_phase2_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         Ok(Self {
             path,
@@ -74,6 +76,7 @@ impl CatalogDb {
             .map_err(|e| format!("Failed to open in-memory catalog DB: {e}"))?;
         init_connection(&conn, false)?;
         init_schema(&conn)?;
+        migrate_phase2_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
@@ -330,9 +333,190 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_match_candidates_provider_channel_id
             ON match_candidates(provider_channel_id);
         CREATE INDEX IF NOT EXISTS idx_match_candidates_canonical_channel_id
-            ON match_candidates(canonical_channel_id);",
+            ON match_candidates(canonical_channel_id);
+        CREATE INDEX IF NOT EXISTS idx_match_candidates_status
+            ON match_candidates(status);",
     )
     .map_err(|e| format!("Failed to initialize catalog DB schema: {e}"))
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(&format!("PRAGMA table_info({table})"))
+        .map_err(|e| format!("Failed to inspect table '{table}': {e}"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |row| row.get(1))
+        .map_err(|e| format!("Failed to read columns for '{table}': {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to map column names for '{table}': {e}"))?;
+
+    if !existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )
+        .map_err(|e| format!("Failed to add column '{table}.{column}': {e}"))?;
+    }
+    Ok(())
+}
+
+/// Idempotent Phase 2 schema migration adding bucket columns, priority, backup tags, latency,
+/// and composite bucket indexes, then backfilling any existing unnormalized rows.
+pub fn migrate_phase2_schema(conn: &Connection) -> Result<(), String> {
+    ensure_column(conn, "providers", "priority", "INTEGER NOT NULL DEFAULT 100")?;
+
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "digits_sig",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "timeshift",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "lang_family",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(conn, "canonical_channels", "region_tag", "TEXT NULL")?;
+
+    ensure_column(
+        conn,
+        "provider_channels",
+        "normalized_name",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "tokens_json",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "digits_sig",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "timeshift",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "lang_family",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(conn, "provider_channels", "region_tag", "TEXT NULL")?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "is_backup_tag",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
+
+    ensure_column(conn, "probe_telemetry", "latency_ms", "INTEGER NULL")?;
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_canonical_channels_bucket
+            ON canonical_channels(digits_sig, timeshift, lang_family);
+         CREATE INDEX IF NOT EXISTS idx_provider_channels_bucket
+            ON provider_channels(digits_sig, timeshift, lang_family);
+         CREATE INDEX IF NOT EXISTS idx_provider_channels_normalized_name
+            ON provider_channels(normalized_name);",
+    )
+    .map_err(|e| format!("Failed to create Phase 2 bucket indexes: {e}"))?;
+
+    // Backfill any pre-Phase-2 provider_channels rows that have empty normalized_name.
+    let pending_pcs: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, raw_name, group_name FROM provider_channels WHERE normalized_name = ''",
+            )
+            .map_err(|e| format!("Failed to prepare pc backfill query: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Failed to query pc backfill rows: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to map pc backfill rows: {e}"))?;
+        rows
+    };
+    if !pending_pcs.is_empty() {
+        let mut upd = conn
+            .prepare(
+                "UPDATE provider_channels
+                 SET normalized_name = ?1, tokens_json = ?2, digits_sig = ?3,
+                     timeshift = ?4, lang_family = ?5, region_tag = ?6,
+                     advertised_res = COALESCE(advertised_res, ?7), is_backup_tag = ?8
+                 WHERE id = ?9",
+            )
+            .map_err(|e| format!("Failed to prepare pc backfill update: {e}"))?;
+        for (id, raw_name, group_name) in pending_pcs {
+            let norm = normalize_channel(&raw_name, &group_name);
+            let tokens_json =
+                serde_json::to_string(&norm.tokens).unwrap_or_else(|_| "[]".to_string());
+            upd.execute(params![
+                norm.normalized_name,
+                tokens_json,
+                norm.digits_sig,
+                norm.timeshift,
+                norm.lang_family,
+                norm.region_tag,
+                norm.advertised_res,
+                if norm.is_backup_tag { 1i64 } else { 0i64 },
+                id
+            ])
+            .map_err(|e| format!("Failed to backfill provider_channel '{id}': {e}"))?;
+        }
+    }
+
+    // Backfill any pre-Phase-2 canonical_channels rows with missing bucket fields.
+    let pending_canons: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, display_name, COALESCE(group_name, '') FROM canonical_channels
+                 WHERE digits_sig = '' AND lang_family = '' AND timeshift = 0 AND region_tag IS NULL",
+            )
+            .map_err(|e| format!("Failed to prepare canonical backfill query: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Failed to query canonical backfill rows: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to map canonical backfill rows: {e}"))?;
+        rows
+    };
+    if !pending_canons.is_empty() {
+        let mut upd = conn
+            .prepare(
+                "UPDATE canonical_channels
+                 SET normalized_name = ?1, digits_sig = ?2, timeshift = ?3,
+                     lang_family = ?4, region_tag = ?5
+                 WHERE id = ?6",
+            )
+            .map_err(|e| format!("Failed to prepare canonical backfill update: {e}"))?;
+        for (id, display_name, group_name) in pending_canons {
+            let norm = normalize_channel(&display_name, &group_name);
+            upd.execute(params![
+                norm.normalized_name,
+                norm.digits_sig,
+                norm.timeshift,
+                norm.lang_family,
+                norm.region_tag,
+                id
+            ])
+            .map_err(|e| format!("Failed to backfill canonical_channel '{id}': {e}"))?;
+        }
+    }
+
+    Ok(())
 }
 
 pub fn upsert_provider_sync(
@@ -376,13 +560,18 @@ pub fn upsert_live_channels_sync(
         let mut insert_canon = tx
             .prepare_cached(
                 "INSERT INTO canonical_channels
-                    (id, display_name, normalized_name, group_name, logo_url, pinned_source_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?6)
+                    (id, display_name, normalized_name, group_name, logo_url, pinned_source_id,
+                     digits_sig, timeshift, lang_family, region_tag, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?10)
                  ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name,
                     normalized_name = excluded.normalized_name,
                     group_name = excluded.group_name,
                     logo_url = excluded.logo_url,
+                    digits_sig = excluded.digits_sig,
+                    timeshift = excluded.timeshift,
+                    lang_family = excluded.lang_family,
+                    region_tag = excluded.region_tag,
                     updated_at = excluded.updated_at",
             )
             .map_err(|e| format!("Failed to prepare canonical insert: {e}"))?;
@@ -391,8 +580,10 @@ pub fn upsert_live_channels_sync(
             .prepare_cached(
                 "INSERT INTO provider_channels
                     (id, provider_id, remote_id, canonical_channel_id, raw_name, group_name, logo_url, cmd,
-                     advertised_res, has_catchup, archive_duration_hours, is_active, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?12)
+                     advertised_res, has_catchup, archive_duration_hours, is_active,
+                     normalized_name, tokens_json, digits_sig, timeshift, lang_family, region_tag,
+                     is_backup_tag, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)
                  ON CONFLICT(provider_id, remote_id) DO UPDATE SET
                     raw_name = excluded.raw_name,
                     group_name = excluded.group_name,
@@ -402,6 +593,13 @@ pub fn upsert_live_channels_sync(
                     has_catchup = excluded.has_catchup,
                     archive_duration_hours = excluded.archive_duration_hours,
                     is_active = 1,
+                    normalized_name = excluded.normalized_name,
+                    tokens_json = excluded.tokens_json,
+                    digits_sig = excluded.digits_sig,
+                    timeshift = excluded.timeshift,
+                    lang_family = excluded.lang_family,
+                    region_tag = excluded.region_tag,
+                    is_backup_tag = excluded.is_backup_tag,
                     updated_at = excluded.updated_at",
             )
             .map_err(|e| format!("Failed to prepare provider_channel insert: {e}"))?;
@@ -412,9 +610,12 @@ pub fn upsert_live_channels_sync(
             }
             let pc_id = provider_channel_id_for(provider_id, &ch.id);
             let canon_id = canonical_channel_id_for(provider_id, &ch.id);
-            let norm = normalize_channel_name(&ch.name);
-            let adv_res = infer_advertised_res(&ch.name);
+            let norm = normalize_channel(&ch.name, group_name);
+            let tokens_json =
+                serde_json::to_string(&norm.tokens).unwrap_or_else(|_| "[]".to_string());
+            let adv_res = norm.advertised_res.or_else(|| infer_advertised_res(&ch.name));
             let has_catchup = if ch.has_archive { 1i64 } else { 0i64 };
+            let is_backup = if norm.is_backup_tag { 1i64 } else { 0i64 };
 
             let existing_canon: Option<String> = tx
                 .query_row(
@@ -432,9 +633,13 @@ pub fn upsert_live_channels_sync(
                     .execute(params![
                         canon_id,
                         ch.name,
-                        norm,
+                        norm.normalized_name,
                         group_name,
                         ch.logo,
+                        norm.digits_sig,
+                        norm.timeshift,
+                        norm.lang_family,
+                        norm.region_tag,
                         now
                     ])
                     .map_err(|e| format!("Failed to insert canonical channel: {e}"))?;
@@ -454,6 +659,13 @@ pub fn upsert_live_channels_sync(
                     adv_res,
                     has_catchup,
                     ch.archive_duration_hours,
+                    norm.normalized_name,
+                    tokens_json,
+                    norm.digits_sig,
+                    norm.timeshift,
+                    norm.lang_family,
+                    norm.region_tag,
+                    is_backup,
                     now
                 ])
                 .map_err(|e| format!("Failed to upsert provider channel: {e}"))?;

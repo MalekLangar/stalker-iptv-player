@@ -1,5 +1,15 @@
-use crate::catalog_db::ChannelTelemetry;
+use crate::catalog_db::{pin_canonical_source_sync, provider_channel_id_for, ChannelTelemetry};
+use crate::channel_matcher::{
+    list_linked_groups_sync, list_match_candidates_sync, merge_channels_sync,
+    resolve_match_candidate_sync, run_channel_matching, unmerge_channel_sync, LinkedGroupDto,
+    MatchCandidateDto, MatchRunSummary, MatcherConfig,
+};
 use crate::downloads::DownloadManager;
+use crate::failover_ranker::{
+    load_failover_candidates_for_channel_sync, max_failover_attempts, rank_candidates,
+    record_channel_failure_sync, required_switch_delay_ms, FailoverSwitchedPayload,
+    FAILOVER_SWITCHED_EVENT,
+};
 use crate::smart_collections::{
     delete_smart_collection_sync, evaluate_smart_collection_sync, list_smart_collections_sync,
     save_smart_collection_sync, SmartCollection, SmartCollectionChannel,
@@ -49,7 +59,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -2654,6 +2664,345 @@ pub async fn get_channel_telemetry(
         .catalog_db
         .get_channel_telemetry(provider_id, remote_ids)
         .await
+}
+
+#[tauri::command]
+pub async fn list_match_candidates(
+    state: State<'_, Arc<AppState>>,
+    status_filter: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<MatchCandidateDto>, String> {
+    let max_rows = limit.unwrap_or(200);
+    state
+        .catalog_db
+        .with_conn(move |conn| list_match_candidates_sync(conn, status_filter.as_deref(), max_rows))
+        .await
+}
+
+#[tauri::command]
+pub async fn resolve_match_candidate(
+    state: State<'_, Arc<AppState>>,
+    candidate_id: String,
+    action: String,
+) -> Result<MatchCandidateDto, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| resolve_match_candidate_sync(conn, &candidate_id, &action))
+        .await
+}
+
+#[tauri::command]
+pub async fn merge_channels(
+    state: State<'_, Arc<AppState>>,
+    source_provider_channel_id: String,
+    target_canonical_channel_id: String,
+) -> Result<String, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            merge_channels_sync(conn, &source_provider_channel_id, &target_canonical_channel_id)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn unmerge_channel(
+    state: State<'_, Arc<AppState>>,
+    provider_channel_id: String,
+) -> Result<String, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| unmerge_channel_sync(conn, &provider_channel_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn pin_source(
+    state: State<'_, Arc<AppState>>,
+    canonical_channel_id: String,
+    provider_channel_id: Option<String>,
+) -> Result<(), String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            pin_canonical_source_sync(conn, &canonical_channel_id, provider_channel_id.as_deref())
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn run_channel_matcher(
+    state: State<'_, Arc<AppState>>,
+    allow_untagged_auto_exact: Option<bool>,
+) -> Result<MatchRunSummary, String> {
+    let config = MatcherConfig {
+        allow_untagged_auto_exact: allow_untagged_auto_exact.unwrap_or(false),
+    };
+    run_channel_matching(&state.catalog_db, config).await
+}
+
+#[tauri::command]
+pub async fn list_linked_groups(
+    state: State<'_, Arc<AppState>>,
+    limit: Option<usize>,
+) -> Result<Vec<LinkedGroupDto>, String> {
+    let max_rows = limit.unwrap_or(150);
+    state
+        .catalog_db
+        .with_conn(move |conn| list_linked_groups_sync(conn, max_rows))
+        .await
+}
+
+async fn resolve_session_for_provider(
+    state: &AppState,
+    provider_id: &str,
+) -> Result<ActiveSession, String> {
+    if let Some(active) = state.session.read().await.clone() {
+        if active.portal_id == provider_id {
+            return Ok(active);
+        }
+    }
+
+    let portal = {
+        let store = state.store.read().await;
+        store
+            .portals
+            .iter()
+            .find(|p| p.id == provider_id)
+            .cloned()
+            .ok_or_else(|| format!("Provider '{provider_id}' not found in saved portals"))?
+    };
+
+    let hydrated = hydrate_portal_secrets(&portal);
+    let client = state.http_client_for(hydrated.allow_insecure_tls);
+    match hydrated.provider_type {
+        ProviderType::Stalker => {
+            let (sess, _) = authenticate_portal(client, &hydrated)
+                .await
+                .map_err(|e| e.summary)?;
+            Ok(sess)
+        }
+        ProviderType::Xtream => {
+            let (sess, _) = authenticate_xtream(client, &hydrated)
+                .await
+                .map_err(|e| e.summary)?;
+            Ok(sess)
+        }
+        ProviderType::M3u => Ok(ActiveSession {
+            portal_id: hydrated.id.clone(),
+            provider_type: ProviderType::M3u,
+            api_endpoint: hydrated
+                .m3u_source
+                .clone()
+                .unwrap_or_else(|| hydrated.portal_url.clone()),
+            referer_url: String::new(),
+            base_host: String::new(),
+            mac_address: String::new(),
+            stb_model: String::new(),
+            token: String::new(),
+            username: None,
+            password: None,
+            m3u_source: hydrated.m3u_source,
+            xmltv_url: hydrated.xmltv_url,
+            sn: None,
+            device_id: None,
+            device_id2: None,
+            signature: None,
+            allow_insecure_tls: hydrated.allow_insecure_tls,
+        }),
+    }
+}
+
+#[tauri::command]
+pub async fn failover_switch_channel(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    remote_id: String,
+    tried_provider_channel_ids: Vec<String>,
+    error_msg: Option<String>,
+) -> Result<Option<FailoverSwitchedPayload>, String> {
+    let failing_pc_id = provider_channel_id_for(&provider_id, &remote_id);
+    let failing_pc_id_for_db = failing_pc_id.clone();
+
+    let (canon_id, mut candidates, backoff_failures) = state
+        .catalog_db
+        .with_conn(move |conn| {
+            let backoff = record_channel_failure_sync(
+                conn,
+                &failing_pc_id_for_db,
+                error_msg.as_deref(),
+            )?;
+            let loaded = load_failover_candidates_for_channel_sync(conn, &failing_pc_id_for_db)?;
+            Ok((
+                loaded.as_ref().map(|(c, _)| c.clone()),
+                loaded.map(|(_, list)| list).unwrap_or_default(),
+                backoff.consecutive_failures,
+            ))
+        })
+        .await?;
+
+    let Some(canon_id) = canon_id else {
+        return Ok(None);
+    };
+    if candidates.len() <= 1 {
+        return Ok(None);
+    }
+
+    let max_attempts = max_failover_attempts(candidates.len());
+    let mut tried_set: HashSet<String> = tried_provider_channel_ids.into_iter().collect();
+    tried_set.insert(failing_pc_id.clone());
+
+    if tried_set.len() >= max_attempts {
+        return Ok(None);
+    }
+
+    let now_ts = Utc::now().timestamp();
+    rank_candidates(&mut candidates, now_ts, Some(&provider_id));
+
+    let next_candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|c| !tried_set.contains(&c.id))
+        .collect();
+
+    if next_candidates.is_empty() {
+        return Ok(None);
+    }
+
+    let attempt_base = tried_set.len();
+    for (offset, target) in next_candidates.into_iter().enumerate() {
+        let attempt = attempt_base + offset + 1;
+        if attempt > max_attempts {
+            break;
+        }
+
+        let delay_ms = required_switch_delay_ms(&provider_id, &target.provider_id);
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
+
+        let Ok(target_session) = resolve_session_for_provider(&state, &target.provider_id).await
+        else {
+            let tid = target.id.clone();
+            let _ = state
+                .catalog_db
+                .with_conn(move |conn| {
+                    record_channel_failure_sync(conn, &tid, Some("failover_provider_auth_failed"))
+                })
+                .await;
+            continue;
+        };
+
+        let resolved_url = if target_session.provider_type != ProviderType::Stalker {
+            target.cmd.clone()
+        } else {
+            match resolve_stream_link(
+                state.http_client_for(target_session.allow_insecure_tls),
+                &target_session,
+                "itv",
+                &target.cmd,
+                Some(&target.remote_id),
+                None,
+            )
+            .await
+            {
+                Ok((url, refreshed_sess)) => {
+                    if let Some(new_sess) = refreshed_sess {
+                        if new_sess.portal_id
+                            == state
+                                .session
+                                .read()
+                                .await
+                                .as_ref()
+                                .map(|s| s.portal_id.as_str())
+                                .unwrap_or("")
+                        {
+                            *state.session.write().await = Some(new_sess);
+                        }
+                    }
+                    url
+                }
+                Err(err) => {
+                    let tid = target.id.clone();
+                    let emsg = err.to_string();
+                    let _ = state
+                        .catalog_db
+                        .with_conn(move |conn| {
+                            record_channel_failure_sync(conn, &tid, Some(&emsg))
+                        })
+                        .await;
+                    continue;
+                }
+            }
+        };
+
+        if resolved_url.trim().is_empty() {
+            continue;
+        }
+
+        let stream_id = Uuid::new_v4().to_string();
+        {
+            let mut reg = state.stream_registry.write().await;
+            if reg.len() >= 32 {
+                if let Some(oldest_key) = reg
+                    .iter()
+                    .min_by_key(|(_, v)| v.created_at)
+                    .map(|(k, _)| k.clone())
+                {
+                    reg.remove(&oldest_key);
+                }
+            }
+            reg.insert(
+                stream_id.clone(),
+                StreamTarget {
+                    portal_id: target_session.portal_id.clone(),
+                    target_url: resolved_url.clone(),
+                    portal_base_host: target_session.base_host.clone(),
+                    mac_address: target_session.mac_address.clone(),
+                    stb_model: target_session.stb_model.clone(),
+                    token: target_session.token.clone(),
+                    referer_url: normalize_portal_referer(&target_session.referer_url),
+                    allow_insecure_tls: target_session.allow_insecure_tls,
+                    created_at: Utc::now().timestamp(),
+                    item_id: Some(target.remote_id.clone()),
+                    is_live: true,
+                },
+            );
+        }
+
+        let proxy_url = build_proxied_stream_url(
+            state.proxy_port,
+            &resolved_url,
+            &target_session.portal_id,
+            Some(&stream_id),
+            &state.proxy_auth_token,
+        );
+
+        let same_provider = target.provider_id == provider_id;
+        let payload = FailoverSwitchedPayload {
+            canonical_channel_id: canon_id,
+            from_provider_channel_id: failing_pc_id,
+            from_provider_id: provider_id,
+            to_provider_channel_id: target.id,
+            to_provider_id: target.provider_id,
+            to_provider_name: target.provider_name,
+            to_remote_id: target.remote_id,
+            to_raw_name: target.raw_name,
+            to_cmd: target.cmd,
+            to_proxy_url: proxy_url,
+            to_direct_url: resolved_url,
+            attempt,
+            max_attempts,
+            same_provider,
+            delay_applied_ms: delay_ms,
+            reason: format!("failover_after_failure_{backoff_failures}"),
+        };
+
+        let _ = app.emit(FAILOVER_SWITCHED_EVENT, &payload);
+        return Ok(Some(payload));
+    }
+
+    Ok(None)
 }
 
 #[cfg(test)]

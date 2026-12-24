@@ -416,3 +416,80 @@ export interface SmartCollectionChannel {
   source: string;
   is_fake_4k: boolean;
 }
+
+export interface MatchCandidateDto {
+  id: string;
+  provider_channel_id: string;
+  canonical_channel_id: string;
+  score: number;
+  reason: string | null;
+  status: string;
+  created_at: number;
+  source_raw_name: string;
+  source_group_name: string;
+  source_provider_id: string;
+  source_provider_name: string;
+  source_current_canonical_id: string;
+  target_display_name: string;
+  target_group_name: string;
+  target_pinned_source_id: string | null;
+  target_linked_count: number;
+}
+
+export interface MatchRunSummary {
+  buckets_scanned: number;
+  pairs_compared: number;
+  auto_exact: number;
+  auto_fuzzy: number;
+  candidates_added: number;
+  skipped_rejected: number;
+}
+
+export interface CanonicalSourceDto {
+  provider_channel_id: string;
+  provider_id: string;
+  provider_name: string;
+  provider_priority: number;
+  remote_id: string;
+  canonical_channel_id: string;
+  canonical_display_name: string;
+  raw_name: string;
+  group_name: string;
+  cmd: string;
+  advertised_res: number | null;
+  is_backup_tag: boolean;
+  is_pinned: boolean;
+  status: string;
+  height: number | null;
+  fps: number | null;
+  latency_ms: number | null;
+  consecutive_failures: number;
+  cooldown_until: number;
+}
+
+export interface LinkedGroupDto {
+  canonical_channel_id: string;
+  display_name: string;
+  group_name: string;
+  pinned_source_id: string | null;
+  sources: CanonicalSourceDto[];
+}
+
+export interface FailoverSwitchedPayload {
+  canonical_channel_id: string;
+  from_provider_channel_id: string;
+  from_provider_id: string;
+  to_provider_channel_id: string;
+  to_provider_id: string;
+  to_provider_name: string;
+  to_remote_id: string;
+  to_raw_name: string;
+  to_cmd: string;
+  to_proxy_url: string;
+  to_direct_url: string;
+  attempt: number;
+  max_attempts: number;
+  same_provider: boolean;
+  delay_applied_ms: number;
+  reason: string;
+}

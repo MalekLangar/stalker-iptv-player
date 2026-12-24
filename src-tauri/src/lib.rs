@@ -1,6 +1,9 @@
 pub mod catalog_db;
+pub mod channel_matcher;
+pub mod channel_normalizer;
 pub mod commands;
 pub mod downloads;
+pub mod failover_ranker;
 pub mod m3u;
 pub mod models;
 pub mod mpv;
@@ -160,6 +163,14 @@ pub fn run() {
             commands::delete_smart_collection,
             commands::evaluate_smart_collection,
             commands::get_channel_telemetry,
+            commands::list_match_candidates,
+            commands::resolve_match_candidate,
+            commands::merge_channels,
+            commands::unmerge_channel,
+            commands::pin_source,
+            commands::run_channel_matcher,
+            commands::list_linked_groups,
+            commands::failover_switch_channel,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running StalkerPulse application");

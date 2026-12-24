@@ -28,6 +28,9 @@
     backupUrls?: string[];
     startSecs?: number;
     onRefreshStreamUrl?: () => Promise<{ url: string; backupUrls?: string[] } | null>;
+    onAttemptFailover?: (
+      errorMsg: string
+    ) => Promise<{ url: string; backupUrls?: string[]; title?: string } | null>;
     onOpenInVlc: () => void;
     onClose: () => void;
     onProgress?: (positionSecs: number, durationSecs: number) => void;
@@ -40,6 +43,7 @@
     backupUrls = [],
     startSecs,
     onRefreshStreamUrl,
+    onAttemptFailover,
     onOpenInVlc,
     onClose,
     onProgress,
@@ -341,6 +345,43 @@
       candidateIndex += 1;
       retryCount = 1;
       reconnectMessage = 'Switching to backup stream...';
+    } else if (onAttemptFailover) {
+      const mySeq = attachSeq;
+      reconnecting = true;
+      reconnectMessage = 'Switching to ranked failover source...';
+      void onAttemptFailover(playerError ?? 'stream_dropped_or_stalled')
+        .then((switched) => {
+          if (mySeq !== attachSeq || userPaused) {
+            reconnecting = false;
+            return;
+          }
+          if (switched?.url) {
+            retryCount = 0;
+            candidateIndex = 0;
+            const extras = (switched.backupUrls ?? []).filter(
+              (u) => Boolean(u) && u !== switched.url
+            );
+            candidateUrls = [switched.url, ...extras];
+            void performReconnect(switched.url, mySeq);
+            return;
+          }
+          if (watchdogInterval) {
+            clearInterval(watchdogInterval);
+            watchdogInterval = null;
+          }
+          reconnecting = false;
+          playerError = `Live stream disconnected after ${MAX_RETRIES} reconnection attempts. Try External VLC or another channel.`;
+        })
+        .catch(() => {
+          if (mySeq !== attachSeq) return;
+          if (watchdogInterval) {
+            clearInterval(watchdogInterval);
+            watchdogInterval = null;
+          }
+          reconnecting = false;
+          playerError = `Live stream disconnected after ${MAX_RETRIES} reconnection attempts. Try External VLC or another channel.`;
+        });
+      return;
     } else {
       if (watchdogInterval) {
         clearInterval(watchdogInterval);

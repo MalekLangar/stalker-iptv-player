@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import { Server, Loader2, Activity, Disc, Download } from 'lucide-svelte';
   import { check, type Update } from '@tauri-apps/plugin-updater';
   import { api, formatDaysRemaining, formatExpiryDisplay, normalizeConnectionError } from './lib/api';
@@ -7,6 +8,7 @@
     ActiveTab,
     AppSettings,
     ConnectionDiagnostic,
+    FailoverSwitchedPayload,
     FavoriteItem,
     PersistedStore,
     PortalProfile,
@@ -49,6 +51,7 @@
 
   let toast: { message: string; isError: boolean } | null = $state(null);
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
+  let unlistenFailover: UnlistenFn | null = null;
 
   let activePortal = $derived(
     store.portals.find((p) => p.id === store.active_portal_id) ?? null
@@ -63,6 +66,17 @@
   }
 
   onMount(async () => {
+    void listen<FailoverSwitchedPayload>('channel://failover-switched', (event) => {
+      const p = event.payload;
+      if (p) {
+        notify(
+          `Failover: switched to "${p.to_raw_name}" (${p.to_provider_name}) · ${p.attempt}/${p.max_attempts}`
+        );
+      }
+    }).then((fn) => {
+      unlistenFailover = fn;
+    });
+
     try {
       store = await api.getPersistedState();
       if (store.active_portal_id) {
@@ -86,6 +100,12 @@
         }
       })
       .catch(() => {});
+  });
+
+  onDestroy(() => {
+    unlistenFailover?.();
+    unlistenFailover = null;
+    if (toastTimer) clearTimeout(toastTimer);
   });
 
   async function connectToPortal(portalId: string) {

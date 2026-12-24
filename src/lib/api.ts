@@ -9,7 +9,11 @@ import type {
   DownloadEnqueueRequest,
   DownloadItem,
   EpisodeItem,
+  FailoverSwitchedPayload,
   FavoriteItem,
+  LinkedGroupDto,
+  MatchCandidateDto,
+  MatchRunSummary,
   MpvBounds,
   MpvPlaybackState,
   PagedChannelResponse,
@@ -467,6 +471,46 @@ export const api = {
 
   getChannelTelemetry: (providerId: string, remoteIds: string[]) =>
     invoke<ChannelTelemetry[]>('get_channel_telemetry', { providerId, remoteIds }),
+
+  listMatchCandidates: (params?: { statusFilter?: string; limit?: number }) =>
+    invoke<MatchCandidateDto[]>('list_match_candidates', {
+      statusFilter: params?.statusFilter ?? 'pending',
+      limit: params?.limit ?? 200,
+    }),
+
+  resolveMatchCandidate: (candidateId: string, action: 'accept' | 'reject') =>
+    invoke<MatchCandidateDto>('resolve_match_candidate', { candidateId, action }),
+
+  mergeChannels: (sourceProviderChannelId: string, targetCanonicalChannelId: string) =>
+    invoke<string>('merge_channels', {
+      sourceProviderChannelId,
+      targetCanonicalChannelId,
+    }),
+
+  unmergeChannel: (providerChannelId: string) =>
+    invoke<string>('unmerge_channel', { providerChannelId }),
+
+  pinSource: (canonicalChannelId: string, providerChannelId: string | null) =>
+    invoke<void>('pin_source', { canonicalChannelId, providerChannelId }),
+
+  runChannelMatcher: (allowUntaggedAutoExact = false) =>
+    invoke<MatchRunSummary>('run_channel_matcher', { allowUntaggedAutoExact }),
+
+  listLinkedGroups: (limit = 150) =>
+    invoke<LinkedGroupDto[]>('list_linked_groups', { limit }),
+
+  failoverSwitchChannel: (params: {
+    providerId: string;
+    remoteId: string;
+    triedProviderChannelIds: string[];
+    errorMsg?: string | null;
+  }) =>
+    invoke<FailoverSwitchedPayload | null>('failover_switch_channel', {
+      providerId: params.providerId,
+      remoteId: params.remoteId,
+      triedProviderChannelIds: params.triedProviderChannelIds,
+      errorMsg: params.errorMsg ?? null,
+    }),
 };
 
 export function formatResolutionBadge(
