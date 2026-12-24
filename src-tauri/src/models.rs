@@ -357,6 +357,33 @@ pub struct CategoryItem {
     pub count: Option<usize>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ChannelFeedDto {
+    pub provider_channel_id: String,
+    pub provider_id: String,
+    pub provider_name: String,
+    pub remote_id: String,
+    pub display_number: String,
+    pub raw_name: String,
+    pub group_name: String,
+    pub cmd: String,
+    pub logo_url: Option<String>,
+    pub epg_id: Option<String>,
+    pub has_catchup: bool,
+    pub archive_duration_hours: Option<i64>,
+    pub is_pinned: bool,
+    pub is_backup_tag: bool,
+    pub status: String,
+    pub advertised_res: Option<i64>,
+    pub probed_width: Option<i64>,
+    pub probed_height: Option<i64>,
+    pub fps: Option<f64>,
+    pub latency_ms: Option<i64>,
+    pub consecutive_failures: i64,
+    pub cooldown_until: i64,
+    pub is_fake_4k: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChannelItem {
     pub id: String,
@@ -368,6 +395,18 @@ pub struct ChannelItem {
     pub has_archive: bool,
     #[serde(default)]
     pub archive_duration_hours: Option<i64>,
+    #[serde(default)]
+    pub canonical_id: Option<String>,
+    #[serde(default)]
+    pub epg_id: Option<String>,
+    #[serde(default)]
+    pub feed_count: usize,
+    #[serde(default)]
+    pub feeds: Vec<ChannelFeedDto>,
+    #[serde(default)]
+    pub best_resolution_label: Option<String>,
+    #[serde(default)]
+    pub best_is_fake_4k: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,4 +1,7 @@
-use crate::catalog_db::{pin_canonical_source_sync, provider_channel_id_for, ChannelTelemetry};
+use crate::catalog_db::{
+    collapse_channels_to_canonical_sync, get_canonical_channel_for_remote_sync,
+    pin_canonical_source_sync, provider_channel_id_for, ChannelTelemetry,
+};
 use crate::channel_matcher::{
     list_linked_groups_sync, list_match_candidates_sync, merge_channels_sync,
     resolve_match_candidate_sync, run_channel_matching, unmerge_channel_sync, LinkedGroupDto,
@@ -338,7 +341,9 @@ pub async fn connect_portal(
                             (ch, group)
                         })
                         .collect();
-                    let _ = db.upsert_live_channels(pid, pairs).await;
+                    if db.upsert_live_channels(pid, pairs).await.is_ok() {
+                        let _ = run_channel_matching(&db, MatcherConfig::default()).await;
+                    }
                 }
             });
             (sess, acct)
@@ -452,17 +457,12 @@ pub async fn get_live_categories(
     Ok(categories)
 }
 
-fn filter_all_channels_page(
+fn filter_all_channels_matching(
     all: &[ChannelItem],
     cat: &str,
     needle: &str,
-    page: usize,
-) -> PagedChannelResponse {
-    let page_size = 50usize;
-    let target_page = page.max(1);
-    let offset = (target_page - 1) * page_size;
-    let matching: Vec<&ChannelItem> = all
-        .iter()
+) -> Vec<ChannelItem> {
+    all.iter()
         .filter(|ch| {
             let cat_ok = cat == "*" || ch.category_id == cat;
             if !cat_ok {
@@ -472,22 +472,78 @@ fn filter_all_channels_page(
                 || ch.name.to_lowercase().contains(needle)
                 || ch.number.to_lowercase().contains(needle)
         })
-        .collect();
-    let total_items = matching.len();
-    let items = matching
-        .into_iter()
-        .skip(offset)
-        .take(page_size)
         .cloned()
-        .collect();
+        .collect()
+}
 
+fn paginate_channels(
+    items: Vec<ChannelItem>,
+    page: usize,
+) -> PagedChannelResponse {
+    let page_size = 50usize;
+    let target_page = page.max(1);
+    let offset = (target_page - 1) * page_size;
+    let total_items = items.len();
+    let page_items = items.into_iter().skip(offset).take(page_size).collect();
     PagedChannelResponse {
         page: target_page,
         total_items,
         page_size,
-        items,
+        items: page_items,
         cancelled: false,
     }
+}
+
+async fn collapse_and_paginate_channels(
+    state: &AppState,
+    provider_id: &str,
+    matching: Vec<ChannelItem>,
+    page: usize,
+) -> PagedChannelResponse {
+    let pid = provider_id.to_string();
+    let fallback = matching.clone();
+    let collapsed = state
+        .catalog_db
+        .with_conn(move |conn| collapse_channels_to_canonical_sync(conn, &pid, &matching))
+        .await
+        .unwrap_or(fallback);
+    paginate_channels(collapsed, page)
+}
+
+async fn sync_and_collapse_page_items(
+    state: &AppState,
+    provider_id: &str,
+    items: Vec<ChannelItem>,
+) -> Vec<ChannelItem> {
+    if items.is_empty() {
+        return items;
+    }
+    let cats_opt = state.categories_cache.read().await.live.clone();
+    let cat_map: HashMap<String, String> = cats_opt
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| (c.id, c.title))
+        .collect();
+    let pairs: Vec<(ChannelItem, String)> = items
+        .iter()
+        .cloned()
+        .map(|ch| {
+            let group = cat_map
+                .get(&ch.category_id)
+                .cloned()
+                .unwrap_or_else(|| ch.category_id.clone());
+            (ch, group)
+        })
+        .collect();
+    let pid = provider_id.to_string();
+    let pid_collapse = pid.clone();
+    let fallback = items.clone();
+    let _ = state.catalog_db.upsert_live_channels(pid, pairs).await;
+    state
+        .catalog_db
+        .with_conn(move |conn| collapse_channels_to_canonical_sync(conn, &pid_collapse, &items))
+        .await
+        .unwrap_or(fallback)
 }
 
 #[tauri::command]
@@ -537,51 +593,64 @@ pub async fn get_live_channels_page(
             let db = state.catalog_db.clone();
             let pid = session.portal_id.clone();
             let cats_opt = state.categories_cache.read().await.live.clone();
-            let items_copy = fetched.clone();
+            let cat_map: HashMap<String, String> = cats_opt
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.id, c.title))
+                .collect();
+            let pairs: Vec<(ChannelItem, String)> = fetched
+                .iter()
+                .cloned()
+                .map(|ch| {
+                    let group = cat_map
+                        .get(&ch.category_id)
+                        .cloned()
+                        .unwrap_or_else(|| ch.category_id.clone());
+                    (ch, group)
+                })
+                .collect();
+            let _ = db.upsert_live_channels(pid, pairs).await;
+            let db_bg = db.clone();
             tauri::async_runtime::spawn(async move {
-                let cat_map: HashMap<String, String> = cats_opt
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|c| (c.id, c.title))
-                    .collect();
-                let pairs: Vec<(ChannelItem, String)> = items_copy
-                    .into_iter()
-                    .map(|ch| {
-                        let group = cat_map
-                            .get(&ch.category_id)
-                            .cloned()
-                            .unwrap_or_else(|| ch.category_id.clone());
-                        (ch, group)
-                    })
-                    .collect();
-                let _ = db.upsert_live_channels(pid, pairs).await;
+                let _ = run_channel_matching(&db_bg, MatcherConfig::default()).await;
             });
             fetched
         };
-        return Ok(filter_all_channels_page(&all, cat, &needle, target_page));
+        let matching = filter_all_channels_matching(&all, cat, &needle);
+        return Ok(collapse_and_paginate_channels(&state, &session.portal_id, matching, target_page).await);
     }
 
     if session.provider_type == ProviderType::M3u {
-        let guard = state.m3u_channels_cache.read().await;
-        let empty = Vec::new();
-        let channels = guard.as_ref().map(|(_, ch)| ch).unwrap_or(&empty);
-        return Ok(filter_all_channels_page(channels, cat, &needle, target_page));
+        let matching = {
+            let guard = state.m3u_channels_cache.read().await;
+            let empty = Vec::new();
+            let channels = guard.as_ref().map(|(_, ch)| ch).unwrap_or(&empty);
+            filter_all_channels_matching(channels, cat, &needle)
+        };
+        return Ok(collapse_and_paginate_channels(&state, &session.portal_id, matching, target_page).await);
     }
 
     if !needle.is_empty() {
-        if let Some(all) = state.all_live_channels.read().await.as_ref() {
-            return Ok(filter_all_channels_page(all, cat, &needle, target_page));
+        let matching_opt = state
+            .all_live_channels
+            .read()
+            .await
+            .as_ref()
+            .map(|all| filter_all_channels_matching(all, cat, &needle));
+        if let Some(matching) = matching_opt {
+            return Ok(collapse_and_paginate_channels(&state, &session.portal_id, matching, target_page).await);
         }
     }
 
     let cache_key = (cat.to_string(), search_norm.clone(), target_page);
 
     if let Some(cached) = state.live_pages_cache.lock().await.get(&cache_key).cloned() {
+        let collapsed = sync_and_collapse_page_items(&state, &session.portal_id, cached.items).await;
         return Ok(PagedChannelResponse {
             page: target_page,
             total_items: cached.total_items,
             page_size: cached.page_size,
-            items: cached.items,
+            items: collapsed,
             cancelled: false,
         });
     }
@@ -628,7 +697,26 @@ pub async fn get_live_channels_page(
 
         if let Some(all) = all_res {
             if !all.is_empty() {
-                let page_out = filter_all_channels_page(&all, cat, &needle, target_page);
+                let cats_opt = state.categories_cache.read().await.live.clone();
+                let cat_map: HashMap<String, String> = cats_opt
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.id, c.title))
+                    .collect();
+                let pairs: Vec<(ChannelItem, String)> = all
+                    .iter()
+                    .cloned()
+                    .map(|ch| {
+                        let group = cat_map
+                            .get(&ch.category_id)
+                            .cloned()
+                            .unwrap_or_else(|| ch.category_id.clone());
+                        (ch, group)
+                    })
+                    .collect();
+                let _ = state.catalog_db.upsert_live_channels(session.portal_id.clone(), pairs).await;
+                let matching = filter_all_channels_matching(&all, cat, &needle);
+                let page_out = collapse_and_paginate_channels(&state, &session.portal_id, matching, target_page).await;
                 *state.all_live_channels.write().await = Some(all);
                 return Ok(page_out);
             }
@@ -647,32 +735,14 @@ pub async fn get_live_channels_page(
         );
     }
 
-    if !res.items.is_empty() {
-        let db = state.catalog_db.clone();
-        let pid = session.portal_id.clone();
-        let cats_opt = state.categories_cache.read().await.live.clone();
-        let items_copy = res.items.clone();
-        tauri::async_runtime::spawn(async move {
-            let cat_map: HashMap<String, String> = cats_opt
-                .unwrap_or_default()
-                .into_iter()
-                .map(|c| (c.id, c.title))
-                .collect();
-            let pairs: Vec<(ChannelItem, String)> = items_copy
-                .into_iter()
-                .map(|ch| {
-                    let group = cat_map
-                        .get(&ch.category_id)
-                        .cloned()
-                        .unwrap_or_else(|| ch.category_id.clone());
-                    (ch, group)
-                })
-                .collect();
-            let _ = db.upsert_live_channels(pid, pairs).await;
-        });
-    }
-
-    Ok(res)
+    let collapsed_items = sync_and_collapse_page_items(&state, &session.portal_id, res.items).await;
+    Ok(PagedChannelResponse {
+        page: res.page,
+        total_items: res.total_items,
+        page_size: res.page_size,
+        items: collapsed_items,
+        cancelled: false,
+    })
 }
 
 async fn get_epg_settings(state: &AppState, portal_id: &str) -> (i32, i64) {
@@ -2751,6 +2821,147 @@ pub async fn list_linked_groups(
         .catalog_db
         .with_conn(move |conn| list_linked_groups_sync(conn, max_rows))
         .await
+}
+
+#[tauri::command]
+pub async fn get_canonical_channel(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    remote_id: String,
+) -> Result<Option<ChannelItem>, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| get_canonical_channel_for_remote_sync(conn, &provider_id, &remote_id))
+        .await
+}
+
+#[tauri::command]
+pub async fn switch_channel_feed(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    remote_id: String,
+    cmd: String,
+    title: String,
+    force_vlc: Option<bool>,
+) -> Result<PlaybackResolution, String> {
+    let mut target_session = resolve_session_for_provider(&state, &provider_id).await?;
+    let direct_url = if target_session.provider_type != ProviderType::Stalker {
+        cmd
+    } else {
+        let (url, refreshed_sess) = resolve_stream_link(
+            state.http_client_for(target_session.allow_insecure_tls),
+            &target_session,
+            "itv",
+            &cmd,
+            Some(&remote_id),
+            None,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        if let Some(new_sess) = refreshed_sess {
+            if new_sess.portal_id
+                == state
+                    .session
+                    .read()
+                    .await
+                    .as_ref()
+                    .map(|s| s.portal_id.as_str())
+                    .unwrap_or("")
+            {
+                *state.session.write().await = Some(new_sess.clone());
+            }
+            target_session = new_sess;
+        }
+        url
+    };
+
+    if direct_url.trim().is_empty() {
+        return Err("Resolved stream URL for selected feed was empty".to_string());
+    }
+
+    let stream_id = Uuid::new_v4().to_string();
+    {
+        let mut reg = state.stream_registry.write().await;
+        if reg.len() >= 32 {
+            if let Some(oldest_key) = reg
+                .iter()
+                .min_by_key(|(_, v)| v.created_at)
+                .map(|(k, _)| k.clone())
+            {
+                reg.remove(&oldest_key);
+            }
+        }
+        reg.insert(
+            stream_id.clone(),
+            StreamTarget {
+                portal_id: target_session.portal_id.clone(),
+                target_url: direct_url.clone(),
+                portal_base_host: target_session.base_host.clone(),
+                mac_address: target_session.mac_address.clone(),
+                stb_model: target_session.stb_model.clone(),
+                token: target_session.token.clone(),
+                referer_url: normalize_portal_referer(&target_session.referer_url),
+                allow_insecure_tls: target_session.allow_insecure_tls,
+                created_at: Utc::now().timestamp(),
+                item_id: Some(remote_id),
+                is_live: true,
+            },
+        );
+    }
+
+    let proxy_url = build_proxied_stream_url(
+        state.proxy_port,
+        &direct_url,
+        &target_session.portal_id,
+        Some(&stream_id),
+        &state.proxy_auth_token,
+    );
+
+    let (proxy_vlc_streams, custom_vlc_path) = {
+        let store = state.store.read().await;
+        (
+            store.settings.proxy_vlc_streams,
+            store.settings.vlc_custom_path.clone(),
+        )
+    };
+
+    let mut launched_vlc = false;
+    let mut vlc_error = None;
+    if force_vlc.unwrap_or(false) {
+        let external_target_url = if proxy_vlc_streams {
+            &proxy_url
+        } else {
+            &direct_url
+        };
+        match resolve_vlc_path(custom_vlc_path.as_deref()) {
+            Some(bin) => {
+                match spawn_vlc_detached(
+                    &bin,
+                    external_target_url,
+                    &target_session.referer_url,
+                    &title,
+                    None,
+                ) {
+                    Ok(()) => launched_vlc = true,
+                    Err(e) => vlc_error = Some(e),
+                }
+            }
+            None => {
+                vlc_error = Some(
+                    "VLC executable not found. Configure a custom VLC path in Settings.".into(),
+                );
+            }
+        }
+    }
+
+    Ok(PlaybackResolution {
+        proxy_url,
+        direct_url,
+        title,
+        launched_vlc,
+        vlc_error,
+        resume_position_secs: None,
+    })
 }
 
 async fn resolve_session_for_provider(

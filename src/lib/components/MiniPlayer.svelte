@@ -11,6 +11,7 @@
     Maximize2,
     Minimize2,
     Pause,
+    Pin,
     Play,
     RotateCcw,
     RotateCw,
@@ -19,7 +20,7 @@
     X,
   } from 'lucide-svelte';
   import { api } from '../api';
-  import type { MpvBounds, MpvPlaybackState } from '../types';
+  import type { ChannelFeedDto, MpvBounds, MpvPlaybackState } from '../types';
 
   interface Props {
     streamUrl: string | null;
@@ -27,10 +28,23 @@
     isLive?: boolean;
     backupUrls?: string[];
     startSecs?: number;
+    feeds?: ChannelFeedDto[];
+    activeFeedId?: string | null;
+    switchingFeed?: boolean;
+    onSelectFeed?: (feed: ChannelFeedDto) => Promise<void> | void;
+    onPinFeed?: (feed: ChannelFeedDto) => Promise<void> | void;
     onRefreshStreamUrl?: () => Promise<{ url: string; backupUrls?: string[] } | null>;
     onAttemptFailover?: (
       errorMsg: string
-    ) => Promise<{ url: string; backupUrls?: string[]; title?: string } | null>;
+    ) => Promise<{
+      url: string;
+      backupUrls?: string[];
+      title?: string;
+      providerId?: string;
+      remoteId?: string;
+      stopFirst?: boolean;
+      delayMs?: number;
+    } | null>;
     onOpenInVlc: () => void;
     onClose: () => void;
     onProgress?: (positionSecs: number, durationSecs: number) => void;
@@ -42,6 +56,11 @@
     isLive = false,
     backupUrls = [],
     startSecs,
+    feeds = [],
+    activeFeedId = null,
+    switchingFeed = false,
+    onSelectFeed,
+    onPinFeed,
     onRefreshStreamUrl,
     onAttemptFailover,
     onOpenInVlc,
@@ -73,6 +92,8 @@
   let lastProgressSent = 0;
   let latestKnownPos = 0;
   let latestKnownDur = 0;
+  let activeStreamUrl: string | null = null;
+  let lastStartedPropUrl: string | null = null;
   let activeVideoEl: HTMLVideoElement | null = null;
   let attachSeq = 0;
   let boundsRaf = 0;
@@ -261,6 +282,116 @@
     userPaused = false;
   }
 
+  function formatFeedResolution(feed: ChannelFeedDto): string {
+    if (feed.consecutive_failures >= 3 || feed.status.toLowerCase() === 'dead') {
+      return 'Dead';
+    }
+    if (feed.is_fake_4k) {
+      return 'Fake 4K';
+    }
+    if (feed.status.toLowerCase() === 'alive' && feed.probed_height && feed.probed_height > 0) {
+      const h = feed.probed_height;
+      const base =
+        h >= 2100 ? '2160P' : h >= 1060 ? '1080P' : h >= 700 ? '720P' : h >= 540 ? '576P' : `${h}P`;
+      const fps = feed.fps && feed.fps >= 45 ? Math.round(feed.fps) : null;
+      return fps ? `${base}${fps}` : base;
+    }
+    if (feed.consecutive_failures >= 1 || feed.status.toLowerCase() === 'degraded') {
+      return 'Degraded';
+    }
+    return 'Unknown';
+  }
+
+  function formatFeedOptionLabel(feed: ChannelFeedDto, idx: number, total: number, multiProvider: boolean): string {
+    const num = feed.display_number || feed.remote_id;
+    const providerPart = multiProvider ? ` · ${feed.provider_name}` : '';
+    const resPart = formatFeedResolution(feed);
+    const catchupPart = feed.has_catchup ? ' · Catch-up' : '';
+    const pinPart = feed.is_pinned ? ' · Pinned' : '';
+    return `Feed ${idx + 1}/${total}: #${num}${providerPart} (${resPart})${catchupPart}${pinPart}`;
+  }
+
+  function handleFeedSelectChange(e: Event) {
+    const targetId = (e.currentTarget as HTMLSelectElement).value;
+    const chosen = feeds.find((f) => f.provider_channel_id === targetId);
+    if (chosen && onSelectFeed) {
+      void onSelectFeed(chosen);
+    }
+  }
+
+  export async function switchFeedInPlace(
+    url: string,
+    opts?: {
+      backupUrls?: string[];
+      providerId?: string | null;
+      remoteId?: string | null;
+      stopFirst?: boolean;
+      delayMs?: number;
+    }
+  ) {
+    const mySeq = ++attachSeq;
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    activeStreamUrl = url;
+    const extras = (opts?.backupUrls ?? []).filter((u) => Boolean(u) && u !== url);
+    candidateUrls = [url, ...extras];
+    candidateIndex = 0;
+    userPaused = false;
+    reconnecting = false;
+    playerError = null;
+    retryCount = 0;
+    lastObservedPos = 0;
+    lastProgressAt = Date.now();
+    // Treat manual feed selection as active with a buffer grace window before watchdog intervenes.
+    reconnectGraceUntil = Date.now() + 4000;
+    hasStartedPlayback = false;
+
+    if (backendMode === 'mpv') {
+      // Clear stale track lists immediately; FILE_LOADED repopulates them for the new feed.
+      if (mpvState) {
+        mpvState = {
+          ...mpvState,
+          audio_tracks: [],
+          subtitle_tracks: [],
+          audio_track_id: null,
+          subtitle_track_id: null,
+          eof_reached: false,
+          paused: false,
+          buffering: true,
+        };
+      }
+      try {
+        const state = await api.mpvSwitchFeed({
+          url,
+          providerId: opts?.providerId ?? null,
+          remoteId: opts?.remoteId ?? null,
+          stopFirst: opts?.stopFirst ?? false,
+          delayMs: opts?.delayMs ?? 0,
+        });
+        if (mySeq !== attachSeq) return;
+        mpvState = state;
+        lastProgressAt = Date.now();
+        reconnectGraceUntil = Date.now() + 4000;
+        scheduleBoundsSync(true);
+        startWatchdog();
+      } catch (err) {
+        if (mySeq !== attachSeq) return;
+        playerError = String(err);
+      }
+      return;
+    }
+
+    cleanupWebEngines();
+    await attachWebPlayer(url, mySeq);
+    if (mySeq === attachSeq) {
+      lastProgressAt = Date.now();
+      reconnectGraceUntil = Date.now() + 4000;
+      startWatchdog();
+    }
+  }
+
   function startWatchdog() {
     if (watchdogInterval) {
       clearInterval(watchdogInterval);
@@ -362,7 +493,13 @@
               (u) => Boolean(u) && u !== switched.url
             );
             candidateUrls = [switched.url, ...extras];
-            void performReconnect(switched.url, mySeq);
+            activeStreamUrl = switched.url;
+            void performReconnect(switched.url, mySeq, {
+              providerId: switched.providerId,
+              remoteId: switched.remoteId,
+              stopFirst: switched.stopFirst,
+              delayMs: switched.delayMs,
+            });
             return;
           }
           if (watchdogInterval) {
@@ -392,7 +529,7 @@
       return;
     }
 
-    const fallbackUrl = candidateUrls[candidateIndex] ?? streamUrl;
+    const fallbackUrl = candidateUrls[candidateIndex] ?? activeStreamUrl ?? streamUrl;
     const delayMs = immediate ? 150 : (RETRY_DELAYS_MS[retryCount - 1] ?? 12000);
     reconnecting = true;
     const mySeq = attachSeq;
@@ -404,8 +541,17 @@
     }, delayMs);
   }
 
-  async function performReconnect(fallbackUrl: string, expectedSeq: number) {
-    if (expectedSeq !== attachSeq || !streamUrl || userPaused) {
+  async function performReconnect(
+    fallbackUrl: string,
+    expectedSeq: number,
+    feedOpts?: {
+      providerId?: string;
+      remoteId?: string;
+      stopFirst?: boolean;
+      delayMs?: number;
+    }
+  ) {
+    if (expectedSeq !== attachSeq || (!activeStreamUrl && !streamUrl) || userPaused) {
       reconnecting = false;
       return;
     }
@@ -416,7 +562,7 @@
     hasStartedPlayback = false;
 
     let targetUrl = fallbackUrl;
-    if (candidateIndex === 0 && onRefreshStreamUrl) {
+    if (!feedOpts && candidateIndex === 0 && onRefreshStreamUrl) {
       const refreshed = await onRefreshStreamUrl().catch(() => null);
       if (expectedSeq !== attachSeq || userPaused) {
         reconnecting = false;
@@ -424,6 +570,7 @@
       }
       if (refreshed?.url) {
         targetUrl = refreshed.url;
+        activeStreamUrl = refreshed.url;
         const extras = (refreshed.backupUrls ?? []).filter((u) => Boolean(u) && u !== refreshed.url);
         candidateUrls = [refreshed.url, ...extras];
       }
@@ -431,10 +578,22 @@
 
     if (backendMode === 'mpv') {
       try {
-        const boundsInfo = getViewportBounds();
-        const state = await api.mpvPlay(targetUrl, undefined, boundsInfo?.bounds);
-        if (expectedSeq !== attachSeq) return;
-        mpvState = state;
+        if (feedOpts) {
+          const state = await api.mpvSwitchFeed({
+            url: targetUrl,
+            providerId: feedOpts.providerId ?? null,
+            remoteId: feedOpts.remoteId ?? null,
+            stopFirst: feedOpts.stopFirst ?? false,
+            delayMs: feedOpts.delayMs ?? 0,
+          });
+          if (expectedSeq !== attachSeq) return;
+          mpvState = state;
+        } else {
+          const boundsInfo = getViewportBounds();
+          const state = await api.mpvPlay(targetUrl, undefined, boundsInfo?.bounds);
+          if (expectedSeq !== attachSeq) return;
+          mpvState = state;
+        }
         reconnecting = false;
         lastProgressAt = Date.now();
         reconnectGraceUntil = Date.now() + RECONNECT_GRACE_MS;
@@ -606,6 +765,7 @@
     cleanupWebEngines();
     clearWatchdog();
     const mySeq = ++attachSeq;
+    activeStreamUrl = url;
     candidateUrls = [url, ...backupUrls.filter((u) => Boolean(u) && u !== url)];
     candidateIndex = 0;
     playerError = null;
@@ -830,8 +990,13 @@
   $effect(() => {
     const url = streamUrl;
     if (url) {
-      void startPlayback(url);
+      if (url !== lastStartedPropUrl) {
+        lastStartedPropUrl = url;
+        void startPlayback(url);
+      }
     } else {
+      lastStartedPropUrl = null;
+      activeStreamUrl = null;
       destroyPlayer();
     }
   });
@@ -858,6 +1023,10 @@
 
   const displayedPos = $derived(seekDragging ? seekPreviewSecs : (mpvState?.position_secs ?? 0));
   const durationSecs = $derived(mpvState?.duration_secs ?? 0);
+  const multiProviderFeeds = $derived(new Set(feeds.map((f) => f.provider_id)).size > 1);
+  const activeFeed = $derived(
+    feeds.find((f) => f.provider_channel_id === activeFeedId) ?? feeds[0] ?? null
+  );
 </script>
 
 {#if streamUrl}
@@ -1101,8 +1270,39 @@
             </div>
           </div>
 
-          <!-- Audio & Subtitle Track Controls -->
+          <!-- Feed, Audio & Subtitle Track Controls -->
           <div class="ml-auto flex flex-wrap items-center gap-1.5">
+            {#if isLive && feeds.length >= 2}
+              <div class="flex shrink-0 items-center gap-1">
+                <select
+                  aria-label="Channel feed"
+                  disabled={switchingFeed}
+                  value={activeFeed?.provider_channel_id ?? ''}
+                  onchange={handleFeedSelectChange}
+                  class="max-w-52 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] text-slate-200 focus:border-accent-500 focus:outline-none disabled:opacity-60"
+                >
+                  {#each feeds as f, idx (f.provider_channel_id)}
+                    <option value={f.provider_channel_id}>
+                      {formatFeedOptionLabel(f, idx, feeds.length, multiProviderFeeds)}
+                    </option>
+                  {/each}
+                </select>
+                {#if onPinFeed && activeFeed}
+                  <button
+                    type="button"
+                    disabled={switchingFeed}
+                    onclick={() => onPinFeed(activeFeed)}
+                    title={activeFeed.is_pinned ? 'Unpin default feed' : 'Set as default / Pin this feed'}
+                    class="flex shrink-0 items-center justify-center rounded-lg border px-1.5 py-1 text-[11px] transition-colors disabled:opacity-50 {activeFeed.is_pinned
+                      ? 'border-accent-500/60 bg-accent-500/20 text-accent-300'
+                      : 'border-surface-700 bg-surface-850 text-slate-400 hover:border-accent-500/50 hover:text-white'}"
+                  >
+                    <Pin class="h-3.5 w-3.5 {activeFeed.is_pinned ? 'fill-current' : ''}" />
+                  </button>
+                {/if}
+              </div>
+            {/if}
+
             {#if (mpvState?.audio_tracks?.length ?? 0) > 0}
               <select
                 aria-label="Audio track"

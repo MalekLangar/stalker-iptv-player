@@ -607,13 +607,31 @@ fn apply_planned_actions_sync(
         .transaction()
         .map_err(|e| format!("Failed to start matcher write transaction: {e}"))?;
 
+    // Track canonical ID redirects so transitive auto-merges (e.g. 509 -> 510, 510 -> 525)
+    // ALWAYS collapse into a single surviving canonical_channel_id instead of splitting.
+    let mut canon_redirects: HashMap<String, String> = HashMap::new();
+    let resolve_canon = |redirects: &HashMap<String, String>, id: &str| -> String {
+        let mut cur = id.to_string();
+        let mut hops = 0;
+        while let Some(next) = redirects.get(&cur) {
+            if next == &cur || hops >= 16 {
+                break;
+            }
+            cur = next.clone();
+            hops += 1;
+        }
+        cur
+    };
+
     for act in actions {
+        let target_canon = resolve_canon(&canon_redirects, &act.target_canonical_id);
+
         // Re-check rejected status inside transaction (both directions) so we NEVER re-suggest rejected pairs.
         let existing_status: Option<String> = tx
             .query_row(
                 "SELECT status FROM match_candidates
                  WHERE provider_channel_id = ?1 AND canonical_channel_id = ?2",
-                params![act.provider_channel_id, act.target_canonical_id],
+                params![act.provider_channel_id, target_canon],
                 |r| r.get(0),
             )
             .optional()
@@ -633,7 +651,7 @@ fn apply_planned_actions_sync(
                    AND mc.canonical_channel_id = pc_src.canonical_channel_id
                    AND pc_rej.canonical_channel_id = ?2
                  LIMIT 1",
-                params![act.provider_channel_id, act.target_canonical_id],
+                params![act.provider_channel_id, target_canon],
                 |r| r.get(0),
             )
             .optional()
@@ -645,16 +663,24 @@ fn apply_planned_actions_sync(
 
         match &act.decision {
             MatchDecision::AutoExact { score, reason } => {
-                merge_provider_channel_into_tx(
-                    &tx,
-                    &act.provider_channel_id,
-                    &act.target_canonical_id,
-                    now,
-                )?;
+                let old_canon: Option<String> = tx
+                    .query_row(
+                        "SELECT canonical_channel_id FROM provider_channels WHERE id = ?1",
+                        params![act.provider_channel_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("Failed to look up source canonical: {e}"))?;
+                if let Some(old_c) = old_canon {
+                    if old_c != target_canon {
+                        merge_entire_canonical_into_tx(&tx, &old_c, &target_canon, now)?;
+                        canon_redirects.insert(old_c, target_canon.clone());
+                    }
+                }
                 upsert_match_candidate_tx(
                     &tx,
                     &act.provider_channel_id,
-                    &act.target_canonical_id,
+                    &target_canon,
                     *score,
                     reason,
                     "auto_exact",
@@ -662,16 +688,24 @@ fn apply_planned_actions_sync(
                 )?;
             }
             MatchDecision::AutoFuzzy { score, reason } => {
-                merge_provider_channel_into_tx(
-                    &tx,
-                    &act.provider_channel_id,
-                    &act.target_canonical_id,
-                    now,
-                )?;
+                let old_canon: Option<String> = tx
+                    .query_row(
+                        "SELECT canonical_channel_id FROM provider_channels WHERE id = ?1",
+                        params![act.provider_channel_id],
+                        |r| r.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("Failed to look up source canonical: {e}"))?;
+                if let Some(old_c) = old_canon {
+                    if old_c != target_canon {
+                        merge_entire_canonical_into_tx(&tx, &old_c, &target_canon, now)?;
+                        canon_redirects.insert(old_c, target_canon.clone());
+                    }
+                }
                 upsert_match_candidate_tx(
                     &tx,
                     &act.provider_channel_id,
-                    &act.target_canonical_id,
+                    &target_canon,
                     *score,
                     reason,
                     "auto_fuzzy",
@@ -683,7 +717,7 @@ fn apply_planned_actions_sync(
                     upsert_match_candidate_tx(
                         &tx,
                         &act.provider_channel_id,
-                        &act.target_canonical_id,
+                        &target_canon,
                         *score,
                         reason,
                         "pending",
@@ -732,6 +766,70 @@ fn upsert_match_candidate_tx(
         ],
     )
     .map_err(|e| format!("Failed to upsert match_candidate: {e}"))?;
+    Ok(())
+}
+
+fn merge_entire_canonical_into_tx(
+    tx: &rusqlite::Transaction<'_>,
+    old_canonical_id: &str,
+    target_canonical_id: &str,
+    now: i64,
+) -> Result<(), String> {
+    if old_canonical_id == target_canonical_id {
+        return Ok(());
+    }
+    let target_exists: Option<String> = tx
+        .query_row(
+            "SELECT id FROM canonical_channels WHERE id = ?1",
+            params![target_canonical_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to verify target canonical channel: {e}"))?;
+    if target_exists.is_none() {
+        return Err(format!(
+            "Target canonical channel '{target_canonical_id}' not found"
+        ));
+    }
+
+    // Preserve any pin from the absorbed canonical if the target has no pin yet.
+    let old_pin: Option<String> = tx
+        .query_row(
+            "SELECT pinned_source_id FROM canonical_channels WHERE id = ?1",
+            params![old_canonical_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to check old canonical pin: {e}"))?
+        .flatten();
+
+    tx.execute(
+        "UPDATE canonical_channels SET pinned_source_id = NULL, updated_at = ?1 WHERE id = ?2",
+        params![now, old_canonical_id],
+    )
+    .map_err(|e| format!("Failed to clear old canonical pin: {e}"))?;
+
+    tx.execute(
+        "UPDATE provider_channels SET canonical_channel_id = ?1, updated_at = ?2 WHERE canonical_channel_id = ?3",
+        params![target_canonical_id, now, old_canonical_id],
+    )
+    .map_err(|e| format!("Failed to reparent canonical group children: {e}"))?;
+
+    if let Some(pin) = old_pin {
+        tx.execute(
+            "UPDATE canonical_channels SET pinned_source_id = ?1, updated_at = ?2
+             WHERE id = ?3 AND pinned_source_id IS NULL",
+            params![pin, now, target_canonical_id],
+        )
+        .map_err(|e| format!("Failed to transfer pin to target canonical: {e}"))?;
+    }
+
+    tx.execute(
+        "DELETE FROM canonical_channels WHERE id = ?1",
+        params![old_canonical_id],
+    )
+    .map_err(|e| format!("Failed to delete absorbed canonical channel: {e}"))?;
+
     Ok(())
 }
 
@@ -1260,6 +1358,12 @@ mod tests {
                             cmd: "http://p1/1.ts".into(),
                             has_archive: false,
                             archive_duration_hours: None,
+                            canonical_id: None,
+                            epg_id: None,
+                            feed_count: 1,
+                            feeds: Vec::new(),
+                            best_resolution_label: None,
+                            best_is_fake_4k: false,
                         },
                         "AR Sports".into(),
                     )],
@@ -1277,6 +1381,12 @@ mod tests {
                             cmd: "http://p2/2.ts".into(),
                             has_archive: false,
                             archive_duration_hours: None,
+                            canonical_id: None,
+                            epg_id: None,
+                            feed_count: 1,
+                            feeds: Vec::new(),
+                            best_resolution_label: None,
+                            best_is_fake_4k: false,
                         },
                         "AR Sports".into(),
                     )],
@@ -1347,6 +1457,70 @@ mod tests {
             })
             .await
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn merges_three_split_sky_cinema_greats_into_single_canonical_id() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = CatalogDb::open_in_memory().expect("open in-memory db");
+            db.with_conn(|conn| {
+                upsert_provider_sync(conn, "p1", "Provider 1", "stalker", "a1")?;
+                // Simulate pre-existing split rows in catalog.db
+                for (id, name) in [
+                    ("509", "UK: SKY CINEMA GREATS 4K"),
+                    ("510", "UK: SKY CINEMA GREATS 4K"),
+                    ("525", "UK: SKY CINEMA GREATS"),
+                ] {
+                    let norm = normalize_channel(name, "UK Movies");
+                    let tokens_json = serde_json::to_string(&norm.tokens).unwrap();
+                    let cid = format!("canon::p1::{id}");
+                    let pcid = provider_channel_id_for("p1", id);
+                    conn.execute(
+                        "INSERT INTO canonical_channels
+                            (id, display_name, normalized_name, group_name, digits_sig, timeshift, lang_family, region_tag, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, 'UK Movies', ?4, ?5, ?6, ?7, 1, 1)",
+                        params![cid, name, norm.normalized_name, norm.digits_sig, norm.timeshift, norm.lang_family, norm.region_tag],
+                    )
+                    .map_err(|e| e.to_string())?;
+                    conn.execute(
+                        "INSERT INTO provider_channels
+                            (id, provider_id, remote_id, canonical_channel_id, raw_name, group_name, cmd, is_active,
+                             normalized_name, tokens_json, digits_sig, timeshift, lang_family, region_tag, display_number, created_at, updated_at)
+                         VALUES (?1, 'p1', ?2, ?3, ?4, 'UK Movies', 'http://p1/x.ts', 1, ?5, ?6, ?7, ?8, ?9, ?10, ?2, 1, 1)",
+                        params![pcid, id, cid, name, norm.normalized_name, tokens_json, norm.digits_sig, norm.timeshift, norm.lang_family, norm.region_tag],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let summary = run_channel_matching(&db, MatcherConfig::default())
+                .await
+                .unwrap();
+            assert!(summary.auto_exact >= 2, "expected exact auto-merges, got {summary:?}");
+
+            let (canon_count, unique_pc_canons): (i64, i64) = db
+                .with_conn(|conn| {
+                    let c: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM canonical_channels", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    let u: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(DISTINCT canonical_channel_id) FROM provider_channels WHERE is_active = 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .map_err(|e| e.to_string())?;
+                    Ok((c, u))
+                })
+                .await
+                .unwrap();
+            assert_eq!(canon_count, 1, "all 3 feeds must collapse to 1 canonical_channel");
+            assert_eq!(unique_pc_canons, 1, "all 3 provider_channels must share 1 canonical_channel_id");
         });
     }
 }

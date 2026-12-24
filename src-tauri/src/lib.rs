@@ -148,6 +148,7 @@ pub fn run() {
             downloads::vod_download_delete,
             downloads::open_downloads_folder,
             mpv::mpv_play,
+            mpv::mpv_switch_feed,
             mpv::mpv_pause_toggle,
             mpv::mpv_seek,
             mpv::mpv_set_volume,
@@ -170,6 +171,8 @@ pub fn run() {
             commands::pin_source,
             commands::run_channel_matcher,
             commands::list_linked_groups,
+            commands::get_canonical_channel,
+            commands::switch_channel_feed,
             commands::failover_switch_channel,
         ])
         .run(tauri::generate_context!())

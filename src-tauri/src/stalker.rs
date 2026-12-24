@@ -985,6 +985,10 @@ fn parse_single_channel(item: &Value, base_host: &str) -> Option<ChannelItem> {
         }
     };
 
+    let epg_id = val_as_opt_string(item, "xmltv_id")
+        .or_else(|| val_as_opt_string(item, "epg_id"))
+        .filter(|s| !s.trim().is_empty());
+
     Some(ChannelItem {
         id,
         number,
@@ -994,6 +998,12 @@ fn parse_single_channel(item: &Value, base_host: &str) -> Option<ChannelItem> {
         cmd,
         has_archive: enable_archive,
         archive_duration_hours: archive_dur,
+        canonical_id: None,
+        epg_id,
+        feed_count: 1,
+        feeds: Vec::new(),
+        best_resolution_label: None,
+        best_is_fake_4k: false,
     })
 }
 

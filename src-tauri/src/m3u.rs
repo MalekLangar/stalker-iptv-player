@@ -72,7 +72,7 @@ pub fn parse_m3u_content(content: &str) -> (Vec<CategoryItem>, Vec<ChannelItem>)
         let stream_url = line.to_string();
         let idx = channels.len() + 1;
 
-        let (id, name, logo, group, has_archive, archive_hours) =
+        let (id, epg_id, name, logo, group, has_archive, archive_hours) =
             if let Some(ref extinf) = pending_extinf {
                 let tvg_id = extract_attr(extinf, "tvg-id");
                 let tvg_name = extract_attr(extinf, "tvg-name");
@@ -92,11 +92,13 @@ pub fn parse_m3u_content(content: &str) -> (Vec<CategoryItem>, Vec<ChannelItem>)
                 } else {
                     tvg_name.unwrap_or_else(|| format!("Channel {idx}"))
                 };
+                let epg = tvg_id.clone().filter(|s| !s.trim().is_empty());
                 let final_id = tvg_id.unwrap_or_else(|| format!("m3u_{idx}"));
-                (final_id, final_name, tvg_logo, group_title, has_arch, arch_hrs)
+                (final_id, epg, final_name, tvg_logo, group_title, has_arch, arch_hrs)
             } else {
                 (
                     format!("m3u_{idx}"),
+                    None,
                     format!("Stream {idx}"),
                     None,
                     "Uncategorized".to_string(),
@@ -121,6 +123,12 @@ pub fn parse_m3u_content(content: &str) -> (Vec<CategoryItem>, Vec<ChannelItem>)
             cmd: stream_url,
             has_archive,
             archive_duration_hours: archive_hours,
+            canonical_id: None,
+            epg_id,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
         });
     }
 

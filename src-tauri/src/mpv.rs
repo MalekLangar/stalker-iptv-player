@@ -934,7 +934,7 @@ impl MpvManager {
                         *guard = snapshot.clone();
                     }
 
-                    if is_active || was_active {
+                    if is_active || was_active || file_loaded_evt {
                         let _ = app.emit("mpv://state", &snapshot);
                     }
                     was_active = is_active;
@@ -1272,6 +1272,80 @@ pub async fn mpv_play(
     }
 
     instance.set_property_flag("pause", false)?;
+    instance.command(&["loadfile", &validated_target, "replace"])?;
+    let _ = instance.set_property_flag("pause", false);
+    let _ = mpv.playback_active_tx.send(true);
+
+    Ok(sync_and_emit_state(&app, &mpv, &instance).await)
+}
+
+#[tauri::command]
+pub async fn mpv_switch_feed(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mpv: State<'_, Arc<MpvManager>>,
+    url: String,
+    provider_id: Option<String>,
+    remote_id: Option<String>,
+    stop_first: Option<bool>,
+    delay_ms: Option<u64>,
+) -> Result<MpvPlaybackState, String> {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return Err("Stream URL cannot be empty".to_string());
+    }
+    if trimmed.starts_with('-') {
+        return Err("Stream target must not start with '-'".to_string());
+    }
+    let validated_target = validate_remote_http_url(trimmed)?;
+
+    // Immediately cancel the previous feed's 5-second passive probe timer so telemetry
+    // never writes to the old provider_channel_id while switching.
+    if let Ok(mut tracker) = mpv.probe_tracker.lock() {
+        tracker.reset(None);
+    }
+    if let Ok(mut pending) = mpv.pending_resume_secs.lock() {
+        *pending = None;
+    }
+
+    let instance = mpv.ensure_initialized(&app).await?;
+    mpv.apply_window_visibility(&app, true)?;
+
+    // Same-provider switch: stop the old connection first and wait >= 400 ms so
+    // single-connection IPTV accounts don't hit "Max connections reached".
+    let requested_delay = delay_ms.unwrap_or(0);
+    let should_stop = stop_first.unwrap_or(requested_delay > 0);
+    if should_stop {
+        let _ = instance.command(&["stop"]);
+        let wait_ms = requested_delay.max(crate::failover_ranker::SAME_PROVIDER_SWITCH_DELAY_MS);
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+    } else if requested_delay > 0 {
+        tokio::time::sleep(Duration::from_millis(requested_delay)).await;
+    }
+
+    let explicit_target = match (provider_id, remote_id) {
+        (Some(pid), Some(rid)) if !pid.trim().is_empty() && !rid.trim().is_empty() => {
+            Some(ProbeTarget {
+                provider_id: pid.trim().to_string(),
+                remote_id: rid.trim().to_string(),
+            })
+        }
+        _ => None,
+    };
+    let probe_target = match explicit_target {
+        Some(t) => Some(t),
+        None => resolve_probe_target_from_url(&state, &validated_target).await,
+    };
+
+    if let Ok(mut db_slot) = mpv.catalog_db.lock() {
+        *db_slot = Some(state.catalog_db.clone());
+    }
+    if let Ok(mut tracker) = mpv.probe_tracker.lock() {
+        tracker.reset(probe_target);
+    }
+
+    let _ = instance.set_property_string("start", "none");
+    let _ = instance.set_property_flag("pause", false);
     instance.command(&["loadfile", &validated_target, "replace"])?;
     let _ = instance.set_property_flag("pause", false);
     let _ = mpv.playback_active_tx.send(true);

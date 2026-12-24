@@ -363,6 +363,7 @@ pub async fn fetch_xtream_live_streams(
         } else {
             None
         };
+        let epg_id = val_opt_str(item, "epg_channel_id").filter(|s| !s.trim().is_empty());
         let cmd = build_xtream_live_url(&session.base_host, user, pass, &stream_id, "ts");
         out.push(ChannelItem {
             id: stream_id,
@@ -373,6 +374,12 @@ pub async fn fetch_xtream_live_streams(
             cmd,
             has_archive,
             archive_duration_hours,
+            canonical_id: None,
+            epg_id,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
         });
     }
     Ok(out)

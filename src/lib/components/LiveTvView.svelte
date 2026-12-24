@@ -37,9 +37,11 @@
     CategoryItem,
     CategoryPref,
     ChannelEpgSummary,
+    ChannelFeedDto,
     ChannelItem,
     ChannelTelemetry,
     EpgProgram,
+    FailoverSwitchedPayload,
     FavoriteItem,
     PortalProfile,
     RecordingEntry,
@@ -83,6 +85,7 @@
   let activeSmartCollectionId: string | null = $state(null);
   let telemetryByChannelId: Record<string, ChannelTelemetry> = $state({});
   let unlistenTelemetry: UnlistenFn | null = null;
+  let unlistenFailover: UnlistenFn | null = null;
   let categoryFilter = $state('');
   let selectedCategoryId = $state('*');
   let channelSearch = $state('');
@@ -109,6 +112,11 @@
   let miniPlayerTitle = $state('');
   let activeLiveChannel: ChannelItem | null = $state(null);
   let activeLiveProviderId = $state('');
+  let activeCanonicalId: string | null = $state(null);
+  let activeCanonicalName = $state('');
+  let activeFeeds: ChannelFeedDto[] = $state([]);
+  let activeFeedProviderChannelId: string | null = $state(null);
+  let switchingFeed = $state(false);
   let activeFailoverTriedIds: string[] = [];
   let playbackBusy = $state(false);
   let copyingUrl = $state(false);
@@ -135,6 +143,49 @@
     )
   );
 
+  function canonicalIdFor(ch: ChannelItem | null | undefined): string {
+    if (!ch) return '';
+    return ch.canonical_id ?? `${portal.id}::${ch.id}`;
+  }
+
+  function feedCountFor(ch: ChannelItem): number {
+    return ch.feed_count ?? (ch.feeds?.length || 1);
+  }
+
+  function formatPlayerHeader(canonName: string, feeds: ChannelFeedDto[], activePcId: string | null): string {
+    if (feeds.length >= 2) {
+      const idx = Math.max(0, feeds.findIndex((f) => f.provider_channel_id === activePcId));
+      const f = feeds[idx];
+      const num = f.display_number || f.remote_id;
+      return `${canonName} • Feed ${idx + 1}/${feeds.length} (#${num})`;
+    }
+    const f = feeds[0];
+    if (f) {
+      const num = f.display_number || f.remote_id;
+      return `${num ? `${num} - ` : ''}${canonName}`;
+    }
+    return canonName;
+  }
+
+  function rowResBadgeFor(ch: ChannelItem): { label: string; isFake4k: boolean } | null {
+    const liveTel = telemetryByChannelId[ch.id];
+    if (liveTel && liveTel.status === 'alive' && liveTel.height && liveTel.height > 0) {
+      return formatResolutionBadge(liveTel);
+    }
+    if (ch.best_resolution_label) {
+      return { label: ch.best_resolution_label, isFake4k: Boolean(ch.best_is_fake_4k) };
+    }
+    return null;
+  }
+
+  function isChannelFavorite(ch: ChannelItem): boolean {
+    if (favoriteIds.has(ch.id)) return true;
+    const cid = canonicalIdFor(ch);
+    if (cid && favoriteIds.has(cid)) return true;
+    if (ch.feeds && ch.feeds.some((f) => favoriteIds.has(f.remote_id))) return true;
+    return false;
+  }
+
   let favoriteIds = $derived(
     new Set(
       favorites
@@ -152,16 +203,56 @@
 
   void listen<ChannelTelemetry>('catalog://telemetry-updated', (event) => {
     const t = event.payload;
-    if (t && t.provider_id === portal.id) {
+    if (!t) return;
+    if (t.provider_id === portal.id) {
       telemetryByChannelId = { ...telemetryByChannelId, [t.remote_id]: t };
+    }
+    // Keep active feed list resolution metadata in sync when passive probing completes.
+    if (activeFeeds.some((f) => f.provider_channel_id === t.provider_channel_id)) {
+      activeFeeds = activeFeeds.map((f) =>
+        f.provider_channel_id === t.provider_channel_id
+          ? {
+              ...f,
+              status: t.status,
+              probed_width: t.width,
+              probed_height: t.height,
+              fps: t.fps,
+              consecutive_failures: t.consecutive_failures,
+              cooldown_until: t.cooldown_until,
+              is_fake_4k: t.is_fake_4k,
+            }
+          : f
+      );
     }
   }).then((fn) => {
     unlistenTelemetry = fn;
   });
 
+  void listen<FailoverSwitchedPayload>('channel://failover-switched', (event) => {
+    const p = event.payload;
+    if (!p || !activeCanonicalId || p.canonical_channel_id !== activeCanonicalId) return;
+    activeFeedProviderChannelId = p.to_provider_channel_id;
+    activeLiveProviderId = p.to_provider_id;
+    if (!activeFailoverTriedIds.includes(p.to_provider_channel_id)) {
+      activeFailoverTriedIds = [...activeFailoverTriedIds, p.to_provider_channel_id];
+    }
+    miniPlayerTitle = formatPlayerHeader(activeCanonicalName, activeFeeds, p.to_provider_channel_id);
+    if (activeLiveChannel) {
+      activeLiveChannel = {
+        ...activeLiveChannel,
+        id: p.to_remote_id,
+        cmd: p.to_cmd,
+      };
+    }
+  }).then((fn) => {
+    unlistenFailover = fn;
+  });
+
   onDestroy(() => {
     unlistenTelemetry?.();
     unlistenTelemetry = null;
+    unlistenFailover?.();
+    unlistenFailover = null;
     clearInterval(epgTickInterval);
     if (searchTimer) clearTimeout(searchTimer);
     if (hoverEpgTimer) clearTimeout(hoverEpgTimer);
@@ -462,9 +553,41 @@
     miniPlayerStreamUrl = null;
     miniPlayerBackupUrls = [];
     activeLiveChannel = null;
+    activeCanonicalId = null;
+    activeCanonicalName = '';
+    activeFeeds = [];
+    activeFeedProviderChannelId = null;
     await tick();
     if (wasPlaying) {
       await new Promise((resolve) => setTimeout(resolve, 40));
+    }
+  }
+
+  async function refreshChannelEntryInLists(providerId: string, remoteId: string) {
+    try {
+      const fresh = await api.getCanonicalChannel(providerId, remoteId);
+      if (!fresh) return null;
+      const freshCid = canonicalIdFor(fresh);
+      const nextSlots = { ...channelSlots };
+      let changed = false;
+      for (const [k, v] of Object.entries(nextSlots)) {
+        if (canonicalIdFor(v) === freshCid) {
+          nextSlots[Number(k)] = { ...fresh, category_id: v.category_id };
+          changed = true;
+        }
+      }
+      if (changed) channelSlots = nextSlots;
+      if (selectedChannel && canonicalIdFor(selectedChannel) === freshCid) {
+        selectedChannel = { ...fresh, category_id: selectedChannel.category_id };
+      }
+      if (activeCanonicalId === freshCid) {
+        activeFeeds = fresh.feeds ?? [];
+        activeCanonicalName = fresh.name;
+        miniPlayerTitle = formatPlayerHeader(activeCanonicalName, activeFeeds, activeFeedProviderChannelId);
+      }
+      return fresh;
+    } catch {
+      return null;
     }
   }
 
@@ -473,23 +596,43 @@
     playbackBusy = true;
     try {
       await stopActiveMiniPlayer();
-      const res = await api.playMedia({
-        mediaType: 'itv',
-        itemId: ch.id,
-        title: `${ch.number ? ch.number + ' - ' : ''}${ch.name}`,
-        poster: ch.logo,
-        cmd: ch.cmd,
-        forceVlc,
-      });
+      const orderedFeeds = ch.feeds ?? [];
+      const primaryFeed = orderedFeeds[0] ?? null;
+      const targetPid = primaryFeed?.provider_id ?? portal.id;
+      const targetRid = primaryFeed?.remote_id ?? ch.id;
+      const targetCmd = primaryFeed?.cmd ?? ch.cmd;
+      const headerTitle = formatPlayerHeader(ch.name, orderedFeeds, primaryFeed?.provider_channel_id ?? null);
+
+      const res =
+        targetPid !== portal.id
+          ? await api.switchChannelFeed({
+              providerId: targetPid,
+              remoteId: targetRid,
+              cmd: targetCmd,
+              title: headerTitle,
+              forceVlc,
+            })
+          : await api.playMedia({
+              mediaType: 'itv',
+              itemId: targetRid,
+              title: headerTitle,
+              poster: ch.logo,
+              cmd: targetCmd,
+              forceVlc,
+            });
 
       if (res.launched_vlc) {
         onNotify(`Launched "${ch.name}" in external player`);
       } else {
         if (res.vlc_error) onNotify(res.vlc_error, true);
-        activeLiveChannel = ch;
-        activeLiveProviderId = portal.id;
+        activeLiveChannel = { ...ch, id: targetRid, cmd: targetCmd };
+        activeLiveProviderId = targetPid;
+        activeCanonicalId = canonicalIdFor(ch);
+        activeCanonicalName = ch.name;
+        activeFeeds = orderedFeeds;
+        activeFeedProviderChannelId = primaryFeed?.provider_channel_id ?? `${targetPid}::${targetRid}`;
         activeFailoverTriedIds = [];
-        miniPlayerTitle = res.title;
+        miniPlayerTitle = headerTitle;
         miniPlayerBackupUrls =
           res.direct_url && res.direct_url !== res.proxy_url ? [res.direct_url] : [];
         miniPlayerStreamUrl = res.proxy_url;
@@ -498,6 +641,85 @@
       onNotify(String(err), true);
     } finally {
       playbackBusy = false;
+    }
+  }
+
+  async function handleSelectFeed(feed: ChannelFeedDto) {
+    if (switchingFeed) return;
+    if (feed.provider_channel_id === activeFeedProviderChannelId) return;
+    switchingFeed = true;
+    const prevProviderId = activeLiveProviderId || portal.id;
+    const sameProvider = prevProviderId === feed.provider_id;
+    const nextTitle = formatPlayerHeader(activeCanonicalName, activeFeeds, feed.provider_channel_id);
+    try {
+      const res = await api.switchChannelFeed({
+        providerId: feed.provider_id,
+        remoteId: feed.remote_id,
+        cmd: feed.cmd,
+        title: nextTitle,
+        forceVlc: false,
+      });
+      activeFeedProviderChannelId = feed.provider_channel_id;
+      activeLiveProviderId = feed.provider_id;
+      activeLiveChannel = activeLiveChannel
+        ? { ...activeLiveChannel, id: feed.remote_id, cmd: feed.cmd }
+        : null;
+      miniPlayerTitle = nextTitle;
+      const extras = res.direct_url && res.direct_url !== res.proxy_url ? [res.direct_url] : [];
+      miniPlayerBackupUrls = extras;
+      await miniPlayerRef?.switchFeedInPlace(res.proxy_url, {
+        backupUrls: extras,
+        providerId: feed.provider_id,
+        remoteId: feed.remote_id,
+        stopFirst: sameProvider,
+        delayMs: sameProvider ? 400 : 0,
+      });
+    } catch (err) {
+      onNotify(`Failed to switch feed: ${String(err)}`, true);
+    } finally {
+      switchingFeed = false;
+    }
+  }
+
+  async function handlePinFeed(feed: ChannelFeedDto) {
+    if (!activeCanonicalId) return;
+    const nextPin = feed.is_pinned ? null : feed.provider_channel_id;
+    try {
+      await api.pinSource(activeCanonicalId, nextPin);
+      onNotify(
+        nextPin
+          ? `Pinned #${feed.display_number || feed.remote_id} as default feed`
+          : 'Unpinned default feed'
+      );
+      await refreshChannelEntryInLists(feed.provider_id, feed.remote_id);
+    } catch (err) {
+      onNotify(String(err), true);
+    }
+  }
+
+  async function handleOpenActiveFeedInVlc() {
+    const activeFeed = activeFeeds.find((f) => f.provider_channel_id === activeFeedProviderChannelId);
+    if (activeFeed) {
+      try {
+        const res = await api.switchChannelFeed({
+          providerId: activeFeed.provider_id,
+          remoteId: activeFeed.remote_id,
+          cmd: activeFeed.cmd,
+          title: formatPlayerHeader(activeCanonicalName, activeFeeds, activeFeed.provider_channel_id),
+          forceVlc: true,
+        });
+        if (res.launched_vlc) {
+          onNotify(`Launched feed #${activeFeed.display_number || activeFeed.remote_id} in VLC`);
+        } else if (res.vlc_error) {
+          onNotify(res.vlc_error, true);
+        }
+      } catch (err) {
+        onNotify(String(err), true);
+      }
+      return;
+    }
+    if (selectedChannel) {
+      await handlePlayChannel(selectedChannel, true);
     }
   }
 
@@ -534,6 +756,20 @@
   }
 
   function handleFav(ch: ChannelItem) {
+    // If any linked feed/canonical id is already favorited, toggle that exact favorite entry off cleanly.
+    const cid = canonicalIdFor(ch);
+    const existing = favorites.find(
+      (f) =>
+        f.portal_id === portal.id &&
+        f.kind === 'live' &&
+        (f.item_id === ch.id ||
+          f.item_id === cid ||
+          Boolean(ch.feeds?.some((feed) => feed.remote_id === f.item_id)))
+    );
+    if (existing) {
+      onToggleFavorite(existing);
+      return;
+    }
     onToggleFavorite({
       portal_id: portal.id,
       kind: 'live',
@@ -644,15 +880,23 @@
       const nextSlots: Record<number, ChannelItem> = {};
       const nextTel: Record<string, ChannelTelemetry> = { ...telemetryByChannelId };
       rows.forEach((r, idx) => {
+        const feedList = r.feeds ?? [];
+        const feedCount = r.feed_count ?? (feedList.length || Math.max(1, r.linked_count));
         nextSlots[idx] = {
           id: r.remote_id,
-          number: String(idx + 1),
+          number: r.display_number || String(idx + 1),
           name: r.raw_name,
           logo: r.logo_url,
           category_id: '*',
           cmd: r.cmd,
           has_archive: r.has_catchup,
           archive_duration_hours: r.archive_duration_hours,
+          canonical_id: r.canonical_channel_id,
+          epg_id: r.epg_id ?? null,
+          feed_count: feedCount,
+          feeds: feedList,
+          best_resolution_label: r.best_resolution_label ?? null,
+          best_is_fake_4k: r.is_fake_4k,
         };
         if (r.status === 'alive' && r.height) {
           nextTel[r.remote_id] = {
@@ -690,22 +934,39 @@
     }
   }
 
-  function toggleFavoritesFilter() {
+  async function toggleFavoritesFilter() {
     favoritesOnly = !favoritesOnly;
     activeSmartCollectionId = null;
     if (favoritesOnly) {
-      const favChannels: ChannelItem[] = favorites
-        .filter((f) => f.portal_id === portal.id && f.kind === 'live')
-        .map((f, idx) => ({
-          id: f.item_id,
-          number: f.extra ?? String(idx + 1),
-          name: f.title,
-          logo: f.poster,
-          category_id: f.category_id ?? '*',
-          cmd: f.cmd ?? '',
-          has_archive: false,
-          archive_duration_hours: null,
-        }));
+      const favs = favorites.filter((f) => f.portal_id === portal.id && f.kind === 'live');
+      const resolved = await Promise.all(
+        favs.map(async (f, idx) => {
+          const canon = await api.getCanonicalChannel(portal.id, f.item_id).catch(() => null);
+          if (canon) {
+            return { ...canon, category_id: f.category_id ?? '*' };
+          }
+          return {
+            id: f.item_id,
+            number: f.extra ?? String(idx + 1),
+            name: f.title,
+            logo: f.poster,
+            category_id: f.category_id ?? '*',
+            cmd: f.cmd ?? '',
+            has_archive: false,
+            archive_duration_hours: null,
+            canonical_id: `${portal.id}::${f.item_id}`,
+            epg_id: null,
+            feed_count: 1,
+            feeds: [],
+          } as ChannelItem;
+        })
+      );
+      const dedup = new Map<string, ChannelItem>();
+      for (const ch of resolved) {
+        const cid = canonicalIdFor(ch);
+        if (!dedup.has(cid)) dedup.set(cid, ch);
+      }
+      const favChannels = Array.from(dedup.values());
       resetListState();
       const nextSlots: Record<number, ChannelItem> = {};
       favChannels.forEach((ch, idx) => {
@@ -723,9 +984,12 @@
   async function handlePlayCatchup(ch: ChannelItem, prog: EpgProgram) {
     playbackBusy = true;
     try {
+      const catchupFeed = ch.feeds?.find((f) => f.has_catchup) ?? null;
+      const targetId = catchupFeed?.remote_id ?? ch.id;
+      const targetCmd = catchupFeed?.cmd ?? ch.cmd;
       const res = await api.resolveCatchupStream({
-        channelId: ch.id,
-        cmd: ch.cmd,
+        channelId: targetId,
+        cmd: targetCmd,
         startTs: prog.start_ts,
         endTs: prog.end_ts,
         title: `${ch.name} - ${prog.title}`,
@@ -913,10 +1177,13 @@
       >
         {#snippet row(ch, _idx)}
           {#if ch}
-            {@const isSelected = selectedChannel?.id === ch.id}
+            {@const rowCid = canonicalIdFor(ch)}
+            {@const isSelected = Boolean(selectedChannel) && canonicalIdFor(selectedChannel) === rowCid}
+            {@const isPlaying = Boolean(activeCanonicalId) && activeCanonicalId === rowCid}
             {@const summary = batchEpg[ch.id]}
             {@const logoUrl = trackThumbnailUrl(ch.logo)}
-            {@const resBadge = formatResolutionBadge(telemetryByChannelId[ch.id])}
+            {@const resBadge = rowResBadgeFor(ch)}
+            {@const feedCount = feedCountFor(ch)}
             <div
               role="button"
               tabindex="0"
@@ -928,7 +1195,7 @@
                 ? 'bg-accent-500/15'
                 : 'hover:bg-surface-900'}"
             >
-              <span class="w-8 shrink-0 font-mono text-[11px] text-slate-500">
+              <span class="w-8 shrink-0 font-mono text-[11px] {isPlaying ? 'font-bold text-accent-400' : 'text-slate-500'}">
                 {ch.number}
               </span>
 
@@ -957,6 +1224,12 @@
 
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1.5">
+                  {#if isPlaying}
+                    <span
+                      class="h-1.5 w-1.5 shrink-0 animate-pulse rounded-full bg-emerald-400"
+                      title="Currently playing"
+                    ></span>
+                  {/if}
                   <span class="truncate line-clamp-1 text-xs font-semibold text-slate-100">{ch.name}</span>
                   {#if resBadge}
                     <span
@@ -965,6 +1238,13 @@
                         : 'bg-emerald-500/15 text-emerald-300'}"
                     >
                       {resBadge.label}
+                    </span>
+                  {/if}
+                  {#if feedCount > 1}
+                    <span
+                      class="shrink-0 rounded bg-accent-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-accent-300"
+                    >
+                      {feedCount} FEEDS
                     </span>
                   {/if}
                   {#if ch.has_archive}
@@ -1070,16 +1350,23 @@
           backupUrls={miniPlayerBackupUrls}
           isLive={true}
           title={miniPlayerTitle}
+          feeds={activeFeeds}
+          activeFeedId={activeFeedProviderChannelId}
+          {switchingFeed}
+          onSelectFeed={handleSelectFeed}
+          onPinFeed={handlePinFeed}
           onRefreshStreamUrl={async () => {
             if (!activeLiveChannel) return null;
-            if (activeLiveProviderId && activeLiveProviderId !== portal.id) return null;
+            const currentPid = activeLiveProviderId || portal.id;
+            const activeFeed = activeFeeds.find((f) => f.provider_channel_id === activeFeedProviderChannelId);
+            const targetCmd = activeFeed?.cmd ?? activeLiveChannel.cmd;
+            const targetRid = activeFeed?.remote_id ?? activeLiveChannel.id;
             try {
-              const res = await api.playMedia({
-                mediaType: 'itv',
-                itemId: activeLiveChannel.id,
-                title: `${activeLiveChannel.number ? activeLiveChannel.number + ' - ' : ''}${activeLiveChannel.name}`,
-                poster: activeLiveChannel.logo,
-                cmd: activeLiveChannel.cmd,
+              const res = await api.switchChannelFeed({
+                providerId: currentPid,
+                remoteId: targetRid,
+                cmd: targetCmd,
+                title: miniPlayerTitle,
                 forceVlc: false,
               });
               return {
@@ -1110,17 +1397,17 @@
               switched.to_provider_channel_id,
             ];
             activeLiveProviderId = switched.to_provider_id;
+            activeFeedProviderChannelId = switched.to_provider_channel_id;
             activeLiveChannel = {
+              ...activeLiveChannel,
               id: switched.to_remote_id,
-              number: '',
-              name: switched.to_raw_name,
-              logo: activeLiveChannel.logo,
-              category_id: activeLiveChannel.category_id,
               cmd: switched.to_cmd,
-              has_archive: false,
-              archive_duration_hours: null,
             };
-            miniPlayerTitle = `${switched.to_raw_name} (${switched.to_provider_name})`;
+            miniPlayerTitle = formatPlayerHeader(
+              activeCanonicalName || switched.to_raw_name,
+              activeFeeds,
+              switched.to_provider_channel_id
+            );
             return {
               url: switched.to_proxy_url,
               backupUrls:
@@ -1128,14 +1415,22 @@
                   ? [switched.to_direct_url]
                   : [],
               title: miniPlayerTitle,
+              providerId: switched.to_provider_id,
+              remoteId: switched.to_remote_id,
+              stopFirst: switched.same_provider,
+              delayMs: switched.delay_applied_ms,
             };
           }}
-          onOpenInVlc={() => selectedChannel && handlePlayChannel(selectedChannel, true)}
+          onOpenInVlc={handleOpenActiveFeedInVlc}
           onClose={() => {
             miniPlayerStreamUrl = null;
             miniPlayerBackupUrls = [];
             activeLiveChannel = null;
             activeLiveProviderId = '';
+            activeCanonicalId = null;
+            activeCanonicalName = '';
+            activeFeeds = [];
+            activeFeedProviderChannelId = null;
             activeFailoverTriedIds = [];
           }}
         />
@@ -1144,7 +1439,8 @@
 
     {#if selectedChannel}
       {@const detailLogo = trackThumbnailUrl(selectedChannel.logo)}
-      {@const detailResBadge = formatResolutionBadge(telemetryByChannelId[selectedChannel.id])}
+      {@const detailResBadge = rowResBadgeFor(selectedChannel)}
+      {@const detailFeedCount = feedCountFor(selectedChannel)}
       <!-- Separate Live TV Channel Action Toolbar Container -->
       <div class="shrink-0 rounded-xl border border-surface-700/80 bg-surface-900 p-3.5">
         <div class="flex items-start justify-between gap-3">
@@ -1177,6 +1473,18 @@
                     {detailResBadge.label}
                   </span>
                 {/if}
+                {#if detailFeedCount > 1}
+                  <span
+                    class="rounded bg-accent-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-accent-300"
+                  >
+                    {detailFeedCount} FEEDS
+                  </span>
+                {/if}
+                {#if selectedChannel.has_archive}
+                  <span class="rounded bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-sky-300">
+                    Catch-Up
+                  </span>
+                {/if}
               </div>
               <h3 class="truncate text-base font-bold text-white">{selectedChannel.name}</h3>
             </div>
@@ -1185,7 +1493,7 @@
           <button
             onclick={() => selectedChannel && handleFav(selectedChannel)}
             title="Toggle Favorite"
-            class="rounded-xl border border-surface-700 p-2 {favoriteIds.has(selectedChannel.id)
+            class="rounded-xl border border-surface-700 p-2 {isChannelFavorite(selectedChannel)
               ? 'border-amber-400/50 bg-amber-400/15 text-amber-300'
               : 'text-slate-400 hover:text-white'}"
           >
@@ -1339,7 +1647,18 @@
 
 <DuplicateReviewModal
   open={dupReviewOpen}
-  onClose={() => (dupReviewOpen = false)}
+  onClose={() => {
+    dupReviewOpen = false;
+    if (activeSmartCollectionId) {
+      const col = smartCollections.find((c) => c.id === activeSmartCollectionId);
+      if (col) {
+        activeSmartCollectionId = null;
+        void selectSmartCollection(col);
+      }
+    } else if (!favoritesOnly) {
+      void resetAndLoad(selectedCategoryId, debouncedSearch);
+    }
+  }}
   {onNotify}
   onPendingCountChange={(count) => (pendingDupCount = count)}
 />

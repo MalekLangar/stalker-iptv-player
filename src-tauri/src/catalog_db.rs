@@ -1,9 +1,11 @@
 use crate::channel_normalizer::normalize_channel;
-use crate::models::{ChannelItem, ProviderType};
+use crate::failover_ranker::{rank_candidates, FailoverCandidate};
+use crate::models::{ChannelFeedDto, ChannelItem, ProviderType};
 use crate::smart_collections::seed_builtin_collections;
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -422,6 +424,18 @@ pub fn migrate_phase2_schema(conn: &Connection) -> Result<(), String> {
         "is_backup_tag",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "display_number",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "provider_channels",
+        "epg_id",
+        "TEXT NULL",
+    )?;
 
     ensure_column(conn, "probe_telemetry", "latency_ms", "INTEGER NULL")?;
 
@@ -582,8 +596,8 @@ pub fn upsert_live_channels_sync(
                     (id, provider_id, remote_id, canonical_channel_id, raw_name, group_name, logo_url, cmd,
                      advertised_res, has_catchup, archive_duration_hours, is_active,
                      normalized_name, tokens_json, digits_sig, timeshift, lang_family, region_tag,
-                     is_backup_tag, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?19)
+                     is_backup_tag, display_number, epg_id, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)
                  ON CONFLICT(provider_id, remote_id) DO UPDATE SET
                     raw_name = excluded.raw_name,
                     group_name = excluded.group_name,
@@ -600,9 +614,31 @@ pub fn upsert_live_channels_sync(
                     lang_family = excluded.lang_family,
                     region_tag = excluded.region_tag,
                     is_backup_tag = excluded.is_backup_tag,
+                    display_number = excluded.display_number,
+                    epg_id = COALESCE(excluded.epg_id, provider_channels.epg_id),
                     updated_at = excluded.updated_at",
             )
             .map_err(|e| format!("Failed to prepare provider_channel insert: {e}"))?;
+
+        let mut find_exact_canon = tx
+            .prepare_cached(
+                "SELECT cc.id
+                 FROM canonical_channels cc
+                 WHERE cc.normalized_name = ?1
+                   AND cc.digits_sig = ?2
+                   AND cc.timeshift = ?3
+                   AND cc.lang_family = ?4
+                   AND ((?5 IS NULL AND cc.region_tag IS NULL) OR cc.region_tag = ?5)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM match_candidates mc
+                       WHERE mc.provider_channel_id = ?6
+                         AND mc.canonical_channel_id = cc.id
+                         AND mc.status = 'rejected'
+                   )
+                 ORDER BY cc.created_at ASC, cc.id ASC
+                 LIMIT 1",
+            )
+            .map_err(|e| format!("Failed to prepare exact canonical lookup: {e}"))?;
 
         for (ch, group_name) in channels {
             if ch.id.trim().is_empty() {
@@ -616,6 +652,13 @@ pub fn upsert_live_channels_sync(
             let adv_res = norm.advertised_res.or_else(|| infer_advertised_res(&ch.name));
             let has_catchup = if ch.has_archive { 1i64 } else { 0i64 };
             let is_backup = if norm.is_backup_tag { 1i64 } else { 0i64 };
+            let clean_number = ch.number.trim().to_string();
+            let clean_epg_id = ch
+                .epg_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
 
             let existing_canon: Option<String> = tx
                 .query_row(
@@ -629,21 +672,56 @@ pub fn upsert_live_channels_sync(
             let target_canon = if let Some(existing) = existing_canon {
                 existing
             } else {
-                insert_canon
-                    .execute(params![
-                        canon_id,
-                        ch.name,
-                        norm.normalized_name,
-                        group_name,
-                        ch.logo,
-                        norm.digits_sig,
-                        norm.timeshift,
-                        norm.lang_family,
-                        norm.region_tag,
-                        now
-                    ])
-                    .map_err(|e| format!("Failed to insert canonical channel: {e}"))?;
-                canon_id
+                let matched_exact = if !norm.lang_family.is_empty()
+                    && !norm.normalized_name.is_empty()
+                {
+                    find_exact_canon
+                        .query_row(
+                            params![
+                                norm.normalized_name,
+                                norm.digits_sig,
+                                norm.timeshift,
+                                norm.lang_family,
+                                norm.region_tag,
+                                pc_id
+                            ],
+                            |row| row.get::<_, String>(0),
+                        )
+                        .optional()
+                        .map_err(|e| format!("Failed to query exact canonical match: {e}"))?
+                } else {
+                    None
+                };
+
+                if let Some(matched_id) = matched_exact {
+                    if let Some(ref logo) = ch.logo {
+                        if !logo.trim().is_empty() {
+                            let _ = tx.execute(
+                                "UPDATE canonical_channels
+                                 SET logo_url = ?1, updated_at = ?2
+                                 WHERE id = ?3 AND (logo_url IS NULL OR TRIM(logo_url) = '')",
+                                params![logo, now, matched_id],
+                            );
+                        }
+                    }
+                    matched_id
+                } else {
+                    insert_canon
+                        .execute(params![
+                            canon_id,
+                            ch.name,
+                            norm.normalized_name,
+                            group_name,
+                            ch.logo,
+                            norm.digits_sig,
+                            norm.timeshift,
+                            norm.lang_family,
+                            norm.region_tag,
+                            now
+                        ])
+                        .map_err(|e| format!("Failed to insert canonical channel: {e}"))?;
+                    canon_id
+                }
             };
 
             insert_pc
@@ -666,6 +744,8 @@ pub fn upsert_live_channels_sync(
                     norm.lang_family,
                     norm.region_tag,
                     is_backup,
+                    clean_number,
+                    clean_epg_id,
                     now
                 ])
                 .map_err(|e| format!("Failed to upsert provider channel: {e}"))?;
@@ -835,6 +915,417 @@ pub fn get_channel_telemetry_sync(
     Ok(out)
 }
 
+pub fn format_probed_resolution_label(
+    status: &str,
+    height: Option<i64>,
+    fps: Option<f64>,
+    is_fake_4k: bool,
+) -> Option<String> {
+    if !status.eq_ignore_ascii_case("alive") {
+        return None;
+    }
+    let h = height.filter(|&v| v > 0)?;
+    if is_fake_4k {
+        return Some("Fake 4K".to_string());
+    }
+    let base = if h >= 2100 {
+        "2160P"
+    } else if h >= 1060 {
+        "1080P"
+    } else if h >= 700 {
+        "720P"
+    } else if h >= 540 {
+        "576P"
+    } else {
+        return Some(format!("{h}P"));
+    };
+    if let Some(f) = fps.filter(|f| f.is_finite() && *f >= 45.0) {
+        Some(format!("{base}{}", f.round() as i64))
+    } else {
+        Some(base.to_string())
+    }
+}
+
+fn pick_clean_canonical_display_name(
+    stored_display_name: &str,
+    feeds: &[ChannelFeedDto],
+) -> String {
+    // Prefer a feed whose raw_name has no advertised resolution token (e.g. "UK: SKY CINEMA GREATS"
+    // over "UK: SKY CINEMA GREATS 4K") when multiple linked feeds exist.
+    if feeds.len() > 1 {
+        if let Some(clean) = feeds
+            .iter()
+            .filter(|f| f.advertised_res.is_none() && !f.is_backup_tag && !f.raw_name.trim().is_empty())
+            .min_by_key(|f| f.raw_name.len())
+        {
+            return clean.raw_name.trim().to_string();
+        }
+    }
+    let trimmed = stored_display_name.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_string();
+    }
+    feeds
+        .first()
+        .map(|f| f.raw_name.trim().to_string())
+        .unwrap_or_default()
+}
+
+fn select_best_probed_feed(feeds: &[ChannelFeedDto]) -> Option<&ChannelFeedDto> {
+    feeds
+        .iter()
+        .filter(|f| f.status.eq_ignore_ascii_case("alive") && f.probed_height.unwrap_or(0) > 0)
+        .max_by(|a, b| {
+            let ha = a.probed_height.unwrap_or(0);
+            let hb = b.probed_height.unwrap_or(0);
+            ha.cmp(&hb)
+                .then_with(|| {
+                    let fa = a.fps.unwrap_or(0.0);
+                    let fb = b.fps.unwrap_or(0.0);
+                    fa.partial_cmp(&fb).unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| a.is_pinned.cmp(&b.is_pinned))
+        })
+}
+
+/// Loads and ranks all active linked `provider_channels` for the given `canonical_channel_id`s
+/// using `failover_ranker::rank_candidates`.
+pub fn load_canonical_feeds_map_sync(
+    conn: &Connection,
+    canonical_ids: &[String],
+    now_ts: i64,
+) -> Result<HashMap<String, (String, Option<String>, Vec<ChannelFeedDto>)>, String> {
+    if canonical_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut out: HashMap<String, (String, Option<String>, Vec<ChannelFeedDto>)> = HashMap::new();
+    let mut rank_entries: HashMap<String, Vec<(FailoverCandidate, ChannelFeedDto)>> = HashMap::new();
+
+    for chunk in canonical_ids.chunks(200) {
+        let placeholders = std::iter::repeat("?")
+            .take(chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT
+                cc.id,
+                cc.display_name,
+                cc.logo_url,
+                pc.id,
+                pc.provider_id,
+                COALESCE(p.name, pc.provider_id),
+                COALESCE(p.priority, 100),
+                pc.remote_id,
+                pc.display_number,
+                pc.raw_name,
+                pc.group_name,
+                pc.cmd,
+                pc.logo_url,
+                pc.epg_id,
+                pc.has_catchup,
+                pc.archive_duration_hours,
+                CASE WHEN cc.pinned_source_id = pc.id THEN 1 ELSE 0 END,
+                pc.is_backup_tag,
+                COALESCE(pt.status, 'unknown'),
+                pc.advertised_res,
+                pt.width,
+                pt.height,
+                pt.fps,
+                pt.latency_ms,
+                COALESCE(pt.consecutive_failures, 0),
+                COALESCE(pt.cooldown_until, 0)
+             FROM canonical_channels cc
+             INNER JOIN provider_channels pc ON pc.canonical_channel_id = cc.id AND pc.is_active = 1
+             LEFT JOIN providers p ON p.id = pc.provider_id
+             LEFT JOIN probe_telemetry pt ON pt.provider_channel_id = pc.id
+             WHERE cc.id IN ({placeholders})"
+        );
+        let bind: Vec<rusqlite::types::Value> = chunk
+            .iter()
+            .cloned()
+            .map(rusqlite::types::Value::Text)
+            .collect();
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to prepare canonical feeds query: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                let canon_id: String = r.get(0)?;
+                let canon_name: String = r.get(1)?;
+                let canon_logo: Option<String> = r.get(2)?;
+                let pc_id: String = r.get(3)?;
+                let provider_id: String = r.get(4)?;
+                let provider_name: String = r.get(5)?;
+                let provider_priority: i64 = r.get(6)?;
+                let remote_id: String = r.get(7)?;
+                let raw_display_number: String = r.get(8)?;
+                let display_number = if raw_display_number.trim().is_empty() {
+                    remote_id.clone()
+                } else {
+                    raw_display_number
+                };
+                let raw_name: String = r.get(9)?;
+                let group_name: String = r.get(10)?;
+                let cmd: String = r.get(11)?;
+                let logo_url: Option<String> = r.get(12)?;
+                let epg_id: Option<String> = r.get(13)?;
+                let has_catchup = r.get::<_, i64>(14)? != 0;
+                let archive_duration_hours: Option<i64> = r.get(15)?;
+                let is_pinned = r.get::<_, i64>(16)? != 0;
+                let is_backup_tag = r.get::<_, i64>(17)? != 0;
+                let status: String = r.get(18)?;
+                let advertised_res: Option<i64> = r.get(19)?;
+                let probed_width: Option<i64> = r.get(20)?;
+                let probed_height: Option<i64> = r.get(21)?;
+                let fps: Option<f64> = r.get(22)?;
+                let latency_ms: Option<i64> = r.get(23)?;
+                let consecutive_failures: i64 = r.get(24)?;
+                let cooldown_until: i64 = r.get(25)?;
+                let is_fake_4k = compute_is_fake_4k(advertised_res, &status, probed_height);
+
+                let candidate = FailoverCandidate {
+                    id: pc_id.clone(),
+                    canonical_channel_id: canon_id.clone(),
+                    provider_id: provider_id.clone(),
+                    provider_name: provider_name.clone(),
+                    provider_priority,
+                    remote_id: remote_id.clone(),
+                    raw_name: raw_name.clone(),
+                    cmd: cmd.clone(),
+                    is_pinned,
+                    is_backup_tag,
+                    status: status.clone(),
+                    consecutive_failures,
+                    cooldown_until,
+                    probed_height,
+                    fps,
+                    latency_ms,
+                };
+                let feed = ChannelFeedDto {
+                    provider_channel_id: pc_id,
+                    provider_id,
+                    provider_name,
+                    remote_id,
+                    display_number,
+                    raw_name,
+                    group_name,
+                    cmd,
+                    logo_url,
+                    epg_id,
+                    has_catchup,
+                    archive_duration_hours,
+                    is_pinned,
+                    is_backup_tag,
+                    status,
+                    advertised_res,
+                    probed_width,
+                    probed_height,
+                    fps,
+                    latency_ms,
+                    consecutive_failures,
+                    cooldown_until,
+                    is_fake_4k,
+                };
+                Ok((canon_id, canon_name, canon_logo, candidate, feed))
+            })
+            .map_err(|e| format!("Failed to execute canonical feeds query: {e}"))?;
+
+        for row in rows {
+            let (canon_id, canon_name, canon_logo, candidate, feed) =
+                row.map_err(|e| format!("Failed to read canonical feed row: {e}"))?;
+            out.entry(canon_id.clone())
+                .or_insert_with(|| (canon_name, canon_logo, Vec::new()));
+            rank_entries
+                .entry(canon_id)
+                .or_default()
+                .push((candidate, feed));
+        }
+    }
+
+    for (canon_id, pairs) in rank_entries {
+        let mut cands: Vec<FailoverCandidate> = pairs.iter().map(|(c, _)| c.clone()).collect();
+        rank_candidates(&mut cands, now_ts, None);
+        let mut feed_by_id: HashMap<String, ChannelFeedDto> = pairs
+            .into_iter()
+            .map(|(_, f)| (f.provider_channel_id.clone(), f))
+            .collect();
+        let ordered_feeds: Vec<ChannelFeedDto> = cands
+            .into_iter()
+            .filter_map(|c| feed_by_id.remove(&c.id))
+            .collect();
+        if let Some(entry) = out.get_mut(&canon_id) {
+            entry.2 = ordered_feeds;
+        }
+    }
+
+    Ok(out)
+}
+
+pub fn build_canonical_channel_item(
+    canon_id: String,
+    canon_display_name: &str,
+    canon_logo: Option<&str>,
+    category_id: String,
+    feeds: Vec<ChannelFeedDto>,
+) -> Option<ChannelItem> {
+    let primary = feeds.first()?;
+    let display_name = pick_clean_canonical_display_name(canon_display_name, &feeds);
+    let has_archive = feeds.iter().any(|f| f.has_catchup);
+    let archive_duration_hours = feeds.iter().filter_map(|f| f.archive_duration_hours).max();
+    let preferred_logo = feeds
+        .iter()
+        .find_map(|f| f.logo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .or_else(|| canon_logo.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned);
+    let preferred_epg_id = feeds
+        .iter()
+        .find_map(|f| f.epg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned);
+    let best_probed = select_best_probed_feed(&feeds);
+    let best_is_fake_4k = best_probed.map(|f| f.is_fake_4k).unwrap_or(false);
+    let best_resolution_label = best_probed
+        .and_then(|f| format_probed_resolution_label(&f.status, f.probed_height, f.fps, f.is_fake_4k));
+    let feed_count = feeds.len();
+
+    Some(ChannelItem {
+        id: primary.remote_id.clone(),
+        number: primary.display_number.clone(),
+        name: display_name,
+        logo: preferred_logo,
+        category_id,
+        cmd: primary.cmd.clone(),
+        has_archive,
+        archive_duration_hours,
+        canonical_id: Some(canon_id),
+        epg_id: preferred_epg_id,
+        feed_count,
+        feeds,
+        best_resolution_label,
+        best_is_fake_4k,
+    })
+}
+
+/// Resolves a list of `ChannelItem`s for `provider_id` against `catalog_db`, deduplicating any
+/// rows that share a `canonical_channel_id` and enriching each collapsed item with its ordered
+/// `feeds` array (ranked via `failover_ranker`), aggregated `has_archive`, preferred `logo` &
+/// `epg_id`, and best probed resolution badge.
+pub fn collapse_channels_to_canonical_sync(
+    conn: &Connection,
+    provider_id: &str,
+    items: &[ChannelItem],
+) -> Result<Vec<ChannelItem>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let remote_ids: Vec<String> = items.iter().map(|c| c.id.clone()).collect();
+    let mut remote_to_canon: HashMap<String, String> = HashMap::new();
+    for chunk in remote_ids.chunks(200) {
+        let placeholders = std::iter::repeat("?")
+            .take(chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT remote_id, canonical_channel_id
+             FROM provider_channels
+             WHERE provider_id = ? AND remote_id IN ({placeholders})"
+        );
+        let mut bind = Vec::with_capacity(chunk.len() + 1);
+        bind.push(rusqlite::types::Value::Text(provider_id.to_string()));
+        for rid in chunk {
+            bind.push(rusqlite::types::Value::Text(rid.clone()));
+        }
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to resolve remote_id->canonical map: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Failed to execute remote_id->canonical map: {e}"))?;
+        for row in rows {
+            let (rid, cid) = row.map_err(|e| format!("Failed to read canonical map row: {e}"))?;
+            remote_to_canon.insert(rid, cid);
+        }
+    }
+
+    let mut unique_canon_ids: Vec<String> = Vec::new();
+    let mut seen_canon: HashSet<String> = HashSet::new();
+    for item in items {
+        if let Some(cid) = remote_to_canon.get(&item.id) {
+            if seen_canon.insert(cid.clone()) {
+                unique_canon_ids.push(cid.clone());
+            }
+        }
+    }
+
+    let now_ts = Utc::now().timestamp();
+    let feeds_map = load_canonical_feeds_map_sync(conn, &unique_canon_ids, now_ts)?;
+
+    let mut emitted_canon: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(cid) = remote_to_canon.get(&item.id) {
+            if !emitted_canon.insert(cid.clone()) {
+                continue;
+            }
+            if let Some((canon_name, canon_logo, feeds)) = feeds_map.get(cid) {
+                if let Some(collapsed) = build_canonical_channel_item(
+                    cid.clone(),
+                    canon_name,
+                    canon_logo.as_deref(),
+                    item.category_id.clone(),
+                    feeds.clone(),
+                ) {
+                    out.push(collapsed);
+                    continue;
+                }
+            }
+        }
+        let mut fallback = item.clone();
+        if fallback.canonical_id.is_none() {
+            fallback.canonical_id = Some(canonical_channel_id_for(provider_id, &fallback.id));
+        }
+        if fallback.feed_count == 0 {
+            fallback.feed_count = 1;
+        }
+        out.push(fallback);
+    }
+
+    Ok(out)
+}
+
+pub fn get_canonical_channel_for_remote_sync(
+    conn: &Connection,
+    provider_id: &str,
+    remote_id: &str,
+) -> Result<Option<ChannelItem>, String> {
+    let canon_id: Option<String> = conn
+        .query_row(
+            "SELECT canonical_channel_id FROM provider_channels WHERE provider_id = ?1 AND remote_id = ?2",
+            params![provider_id, remote_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to resolve canonical channel for remote_id: {e}"))?;
+    let Some(canon_id) = canon_id else {
+        return Ok(None);
+    };
+    let now_ts = Utc::now().timestamp();
+    let map = load_canonical_feeds_map_sync(conn, &[canon_id.clone()], now_ts)?;
+    let Some((canon_name, canon_logo, feeds)) = map.get(&canon_id) else {
+        return Ok(None);
+    };
+    Ok(build_canonical_channel_item(
+        canon_id,
+        canon_name,
+        canon_logo.as_deref(),
+        "*".to_string(),
+        feeds.clone(),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -849,6 +1340,12 @@ mod tests {
             cmd: "ffmpeg http://example.com/live/1.ts".to_string(),
             has_archive: true,
             archive_duration_hours: Some(72),
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
         }
     }
 
@@ -1013,5 +1510,105 @@ mod tests {
         assert_eq!(infer_advertised_res("BBC One HD"), Some(720));
         assert_eq!(infer_advertised_res("Local News SD"), Some(480));
         assert_eq!(infer_advertised_res("Cartoon Network"), None);
+    }
+
+    #[test]
+    fn collapses_sky_cinema_greats_variants_into_single_canonical_row() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        let ch509 = ChannelItem {
+            id: "509".into(),
+            number: "509".into(),
+            name: "UK: SKY CINEMA GREATS 4K".into(),
+            logo: None,
+            category_id: "movies".into(),
+            cmd: "ffmpeg http://example.com/509.ts".into(),
+            has_archive: false,
+            archive_duration_hours: None,
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+        let ch510 = ChannelItem {
+            id: "510".into(),
+            number: "510".into(),
+            name: "UK: SKY CINEMA GREATS 4K".into(),
+            logo: Some("https://img.example.com/greats.png".into()),
+            category_id: "movies".into(),
+            cmd: "ffmpeg http://example.com/510.ts".into(),
+            has_archive: true,
+            archive_duration_hours: Some(72),
+            canonical_id: None,
+            epg_id: Some("SkyCinemaGreats.uk".into()),
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+        let ch525 = ChannelItem {
+            id: "525".into(),
+            number: "525".into(),
+            name: "UK: SKY CINEMA GREATS".into(),
+            logo: None,
+            category_id: "movies".into(),
+            cmd: "ffmpeg http://example.com/525.ts".into(),
+            has_archive: false,
+            archive_duration_hours: None,
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+
+        let raw_items = vec![
+            (ch509.clone(), "UK Movies".into()),
+            (ch510.clone(), "UK Movies".into()),
+            (ch525.clone(), "UK Movies".into()),
+        ];
+        upsert_live_channels_sync(&mut conn, "p1", &raw_items).unwrap();
+
+        // Give 525 alive 1080p50 telemetry so failover ranker puts it first.
+        record_mpv_passive_telemetry_sync(
+            &conn,
+            &PassiveProbeSnapshot {
+                provider_id: "p1".into(),
+                remote_id: "525".into(),
+                width: 1920,
+                height: Some(1080),
+                fps: Some(50.0),
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                bitrate_bps: Some(6_000_000),
+            },
+        )
+        .unwrap();
+
+        let collapsed =
+            collapse_channels_to_canonical_sync(&conn, "p1", &[ch509, ch510, ch525]).unwrap();
+        assert_eq!(collapsed.len(), 1, "3 linked feeds must collapse to 1 canonical row");
+
+        let row = &collapsed[0];
+        assert_eq!(row.feed_count, 3);
+        assert_eq!(row.feeds.len(), 3);
+        assert!(row.has_archive, "has_archive must be aggregated across linked feeds");
+        assert_eq!(row.archive_duration_hours, Some(72));
+        assert_eq!(row.logo.as_deref(), Some("https://img.example.com/greats.png"));
+        assert_eq!(row.epg_id.as_deref(), Some("SkyCinemaGreats.uk"));
+        assert_eq!(row.name, "UK: SKY CINEMA GREATS");
+        assert_eq!(row.best_resolution_label.as_deref(), Some("1080P50"));
+        // Alive 1080p50 feed #525 must be ranked first ahead of unknown 509/510.
+        assert_eq!(row.feeds[0].remote_id, "525");
+        assert_eq!(row.id, "525");
+        assert_eq!(row.number, "525");
+        let rest_ids: Vec<&str> = row.feeds[1..].iter().map(|f| f.remote_id.as_str()).collect();
+        assert!(rest_ids.contains(&"509"));
+        assert!(rest_ids.contains(&"510"));
     }
 }

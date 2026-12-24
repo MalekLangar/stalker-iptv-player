@@ -1,8 +1,12 @@
-use crate::catalog_db::compute_is_fake_4k;
+use crate::catalog_db::{
+    compute_is_fake_4k, format_probed_resolution_label, load_canonical_feeds_map_sync,
+};
+use crate::models::ChannelFeedDto;
 use chrono::Utc;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -99,6 +103,16 @@ pub struct SmartCollectionChannel {
     pub bitrate_bps: Option<i64>,
     pub source: String,
     pub is_fake_4k: bool,
+    #[serde(default)]
+    pub display_number: String,
+    #[serde(default)]
+    pub epg_id: Option<String>,
+    #[serde(default)]
+    pub feed_count: usize,
+    #[serde(default)]
+    pub feeds: Vec<ChannelFeedDto>,
+    #[serde(default)]
+    pub best_resolution_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -567,14 +581,93 @@ pub fn evaluate_rules_sync(
                 audio_codec: row.get(17)?,
                 bitrate_bps: row.get(18)?,
                 source: row.get(19)?,
+                display_number: String::new(),
+                epg_id: None,
+                feed_count: 1,
+                feeds: Vec::new(),
+                best_resolution_label: None,
             })
         })
         .map_err(|e| format!("Failed to execute smart collection query: {e}"))?;
 
-    let mut out = Vec::new();
+    // Collapse results to ONE row per canonical_channel_id with ordered feeds and aggregated metadata.
+    let mut raw_rows = Vec::new();
+    let mut seen_canon: HashSet<String> = HashSet::new();
+    let mut canon_ids: Vec<String> = Vec::new();
     for item in rows {
-        out.push(item.map_err(|e| format!("Failed to read evaluated channel row: {e}"))?);
+        let r = item.map_err(|e| format!("Failed to read evaluated channel row: {e}"))?;
+        if seen_canon.insert(r.canonical_channel_id.clone()) {
+            canon_ids.push(r.canonical_channel_id.clone());
+            raw_rows.push(r);
+        }
     }
+
+    let now_ts = Utc::now().timestamp();
+    let feeds_map = load_canonical_feeds_map_sync(conn, &canon_ids, now_ts)?;
+
+    let mut out = Vec::with_capacity(raw_rows.len());
+    for mut row in raw_rows {
+        if let Some((canon_name, canon_logo, feeds)) = feeds_map.get(&row.canonical_channel_id) {
+            if let Some(primary) = feeds.first() {
+                let agg_catchup = feeds.iter().any(|f| f.has_catchup);
+                let agg_archive_hours = feeds.iter().filter_map(|f| f.archive_duration_hours).max();
+                let preferred_logo = feeds
+                    .iter()
+                    .find_map(|f| f.logo_url.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .or_else(|| canon_logo.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToOwned::to_owned);
+                let preferred_epg = feeds
+                    .iter()
+                    .find_map(|f| f.epg_id.as_deref().map(str::trim).filter(|s| !s.is_empty()))
+                    .map(ToOwned::to_owned);
+                let best_alive = feeds
+                    .iter()
+                    .filter(|f| f.status.eq_ignore_ascii_case("alive") && f.probed_height.unwrap_or(0) > 0)
+                    .max_by_key(|f| f.probed_height.unwrap_or(0));
+
+                row.provider_channel_id = primary.provider_channel_id.clone();
+                row.provider_id = primary.provider_id.clone();
+                row.remote_id = primary.remote_id.clone();
+                row.display_number = primary.display_number.clone();
+                if feeds.len() > 1 {
+                    if let Some(clean) = feeds
+                        .iter()
+                        .filter(|f| f.advertised_res.is_none() && !f.is_backup_tag && !f.raw_name.trim().is_empty())
+                        .min_by_key(|f| f.raw_name.len())
+                    {
+                        row.raw_name = clean.raw_name.trim().to_string();
+                    } else if !canon_name.trim().is_empty() {
+                        row.raw_name = canon_name.trim().to_string();
+                    }
+                }
+                row.cmd = primary.cmd.clone();
+                row.logo_url = preferred_logo;
+                row.epg_id = preferred_epg;
+                row.has_catchup = agg_catchup;
+                row.archive_duration_hours = agg_archive_hours;
+                row.linked_count = feeds.len() as i64;
+                row.feed_count = feeds.len();
+                if let Some(best) = best_alive {
+                    row.best_resolution_label = format_probed_resolution_label(
+                        &best.status,
+                        best.probed_height,
+                        best.fps,
+                        best.is_fake_4k,
+                    );
+                    if row.height.unwrap_or(0) < best.probed_height.unwrap_or(0) {
+                        row.width = best.probed_width;
+                        row.height = best.probed_height;
+                        row.fps = best.fps;
+                        row.status = best.status.clone();
+                        row.is_fake_4k = best.is_fake_4k;
+                    }
+                }
+                row.feeds = feeds.clone();
+            }
+        }
+        out.push(row);
+    }
+
     Ok(out)
 }
 
@@ -597,6 +690,12 @@ mod tests {
             cmd: format!("ffmpeg http://example.com/{id}.ts"),
             has_archive,
             archive_duration_hours: if has_archive { Some(48) } else { None },
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
         }
     }
 
@@ -751,8 +850,10 @@ mod tests {
 
                 let protected =
                     evaluate_smart_collection_sync(conn, "builtin-failover-protected", None, 50)?;
-                assert_eq!(protected.len(), 2);
-                assert!(protected.iter().all(|c| c.linked_count == 2));
+                assert_eq!(protected.len(), 1, "linked sources must collapse to 1 canonical row");
+                assert_eq!(protected[0].linked_count, 2);
+                assert_eq!(protected[0].feed_count, 2);
+                assert_eq!(protected[0].feeds.len(), 2);
                 Ok(())
             })
             .await

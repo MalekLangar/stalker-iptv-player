@@ -4,6 +4,7 @@ import type {
   CategoryItem,
   CategoryPref,
   ChannelEpgSummary,
+  ChannelItem,
   ChannelTelemetry,
   ConnectionDiagnostic,
   DownloadEnqueueRequest,
@@ -372,6 +373,21 @@ export const api = {
       bounds: bounds ?? null,
     }),
 
+  mpvSwitchFeed: (params: {
+    url: string;
+    providerId?: string | null;
+    remoteId?: string | null;
+    stopFirst?: boolean;
+    delayMs?: number;
+  }) =>
+    invoke<MpvPlaybackState>('mpv_switch_feed', {
+      url: params.url,
+      providerId: params.providerId ?? null,
+      remoteId: params.remoteId ?? null,
+      stopFirst: params.stopFirst ?? null,
+      delayMs: params.delayMs ?? null,
+    }),
+
   mpvPauseToggle: () => invoke<boolean>('mpv_pause_toggle'),
 
   mpvSeek: (seconds: number, relative = false) =>
@@ -498,6 +514,24 @@ export const api = {
 
   listLinkedGroups: (limit = 150) =>
     invoke<LinkedGroupDto[]>('list_linked_groups', { limit }),
+
+  getCanonicalChannel: (providerId: string, remoteId: string) =>
+    invoke<ChannelItem | null>('get_canonical_channel', { providerId, remoteId }),
+
+  switchChannelFeed: (params: {
+    providerId: string;
+    remoteId: string;
+    cmd: string;
+    title: string;
+    forceVlc?: boolean;
+  }) =>
+    invoke<PlaybackResolution>('switch_channel_feed', {
+      providerId: params.providerId,
+      remoteId: params.remoteId,
+      cmd: params.cmd,
+      title: params.title,
+      forceVlc: params.forceVlc ?? null,
+    }),
 
   failoverSwitchChannel: (params: {
     providerId: string;

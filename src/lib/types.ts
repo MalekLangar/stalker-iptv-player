@@ -137,6 +137,32 @@ export interface CategoryItem {
   count: number | null;
 }
 
+export interface ChannelFeedDto {
+  provider_channel_id: string;
+  provider_id: string;
+  provider_name: string;
+  remote_id: string;
+  display_number: string;
+  raw_name: string;
+  group_name: string;
+  cmd: string;
+  logo_url: string | null;
+  epg_id: string | null;
+  has_catchup: boolean;
+  archive_duration_hours: number | null;
+  is_pinned: boolean;
+  is_backup_tag: boolean;
+  status: string;
+  advertised_res: number | null;
+  probed_width: number | null;
+  probed_height: number | null;
+  fps: number | null;
+  latency_ms: number | null;
+  consecutive_failures: number;
+  cooldown_until: number;
+  is_fake_4k: boolean;
+}
+
 export interface ChannelItem {
   id: string;
   number: string;
@@ -146,6 +172,12 @@ export interface ChannelItem {
   cmd: string;
   has_archive: boolean;
   archive_duration_hours?: number | null;
+  canonical_id?: string | null;
+  epg_id?: string | null;
+  feed_count?: number;
+  feeds?: ChannelFeedDto[];
+  best_resolution_label?: string | null;
+  best_is_fake_4k?: boolean;
 }
 
 export interface PagedChannelResponse {
@@ -415,6 +447,11 @@ export interface SmartCollectionChannel {
   bitrate_bps: number | null;
   source: string;
   is_fake_4k: boolean;
+  display_number?: string;
+  epg_id?: string | null;
+  feed_count?: number;
+  feeds?: ChannelFeedDto[];
+  best_resolution_label?: string | null;
 }
 
 export interface MatchCandidateDto {
