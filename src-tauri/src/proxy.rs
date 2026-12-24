@@ -197,6 +197,8 @@ async fn resolve_target_from_state(
                 referer_url: normalize_portal_referer(&session.referer_url),
                 allow_insecure_tls: session.allow_insecure_tls,
                 created_at: Utc::now().timestamp(),
+                item_id: None,
+                is_live: false,
             });
         }
     }
@@ -216,6 +218,8 @@ async fn resolve_target_from_state(
             referer_url: normalize_portal_referer(&portal.portal_url),
             allow_insecure_tls: portal.allow_insecure_tls,
             created_at: Utc::now().timestamp(),
+            item_id: None,
+            is_live: false,
         });
     }
 

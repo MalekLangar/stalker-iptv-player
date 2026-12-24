@@ -4,6 +4,7 @@ import type {
   CategoryItem,
   CategoryPref,
   ChannelEpgSummary,
+  ChannelTelemetry,
   ConnectionDiagnostic,
   DownloadEnqueueRequest,
   DownloadItem,
@@ -22,6 +23,8 @@ import type {
   SeasonEnqueueResult,
   SeasonEpisodeDescriptor,
   SeasonItem,
+  SmartCollection,
+  SmartCollectionChannel,
   VlcStatus,
   WatchProgressEntry,
 } from './types';
@@ -432,7 +435,58 @@ export const api = {
   vodDownloadDelete: (id: string) => invoke<void>('vod_download_delete', { id }),
 
   openDownloadsFolder: () => invoke<void>('open_downloads_folder'),
+
+  listSmartCollections: () => invoke<SmartCollection[]>('list_smart_collections'),
+
+  saveSmartCollection: (params: {
+    id?: string | null;
+    name: string;
+    rulesJson: string;
+    sortOrder?: number | null;
+  }) =>
+    invoke<SmartCollection>('save_smart_collection', {
+      id: params.id ?? null,
+      name: params.name,
+      rulesJson: params.rulesJson,
+      sortOrder: params.sortOrder ?? null,
+    }),
+
+  deleteSmartCollection: (id: string) =>
+    invoke<boolean>('delete_smart_collection', { id }),
+
+  evaluateSmartCollection: (params: {
+    id: string;
+    providerId?: string | null;
+    limit?: number | null;
+  }) =>
+    invoke<SmartCollectionChannel[]>('evaluate_smart_collection', {
+      id: params.id,
+      providerId: params.providerId ?? null,
+      limit: params.limit ?? null,
+    }),
+
+  getChannelTelemetry: (providerId: string, remoteIds: string[]) =>
+    invoke<ChannelTelemetry[]>('get_channel_telemetry', { providerId, remoteIds }),
 };
+
+export function formatResolutionBadge(
+  telemetry: Pick<ChannelTelemetry, 'height' | 'fps' | 'is_fake_4k' | 'status'> | undefined
+): { label: string; isFake4k: boolean } | null {
+  if (!telemetry || telemetry.status !== 'alive' || !telemetry.height || telemetry.height <= 0) {
+    return null;
+  }
+  if (telemetry.is_fake_4k) {
+    return { label: 'Fake 4K', isFake4k: true };
+  }
+  const h = telemetry.height;
+  const base =
+    h >= 2100 ? '2160p' : h >= 1060 ? '1080p' : h >= 700 ? '720p' : h >= 540 ? '576p' : `${h}p`;
+  const roundedFps = telemetry.fps && telemetry.fps >= 45 ? Math.round(telemetry.fps) : null;
+  return {
+    label: roundedFps ? `${base}${roundedFps}` : base,
+    isFake4k: false,
+  };
+}
 
 export function parseExpiryTimestampMs(expiresAt: string | null | undefined): number | null {
   if (!expiresAt) return null;

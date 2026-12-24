@@ -1,4 +1,9 @@
+use crate::catalog_db::ChannelTelemetry;
 use crate::downloads::DownloadManager;
+use crate::smart_collections::{
+    delete_smart_collection_sync, evaluate_smart_collection_sync, list_smart_collections_sync,
+    save_smart_collection_sync, SmartCollection, SmartCollectionChannel,
+};
 use crate::m3u::{authenticate_m3u, fetch_xmltv_epg};
 use crate::models::{
     AppSettings, CategoryItem, CategoryPref, ChannelEpgSummary, ChannelItem, ConnectionDiagnostic,
@@ -304,7 +309,28 @@ pub async fn connect_portal(
             let (sess, acct, cats, channels) =
                 authenticate_m3u(api_client, &hydrated_portal).await?;
             state.categories_cache.write().await.live = Some(cats.clone());
-            *state.m3u_channels_cache.write().await = Some((cats, channels));
+            *state.m3u_channels_cache.write().await = Some((cats.clone(), channels.clone()));
+            let db = state.catalog_db.clone();
+            let pid = hydrated_portal.id.clone();
+            let pname = hydrated_portal.name.clone();
+            let ptype = hydrated_portal.provider_type;
+            tauri::async_runtime::spawn(async move {
+                if db.upsert_provider(pid.clone(), pname, ptype, pid.clone()).await.is_ok() {
+                    let cat_map: HashMap<String, String> =
+                        cats.into_iter().map(|c| (c.id, c.title)).collect();
+                    let pairs: Vec<(ChannelItem, String)> = channels
+                        .into_iter()
+                        .map(|ch| {
+                            let group = cat_map
+                                .get(&ch.category_id)
+                                .cloned()
+                                .unwrap_or_else(|| ch.category_id.clone());
+                            (ch, group)
+                        })
+                        .collect();
+                    let _ = db.upsert_live_channels(pid, pairs).await;
+                }
+            });
             (sess, acct)
         }
     };
@@ -334,6 +360,16 @@ pub async fn connect_portal(
         });
     };
     let _ = save_store(&state.store_path, &store);
+    {
+        let db = state.catalog_db.clone();
+        let pid = updated.id.clone();
+        let pname = updated.name.clone();
+        let ptype = updated.provider_type;
+        tauri::async_runtime::spawn(async move {
+            // Store only an opaque account_ref (profile UUID), never passwords/tokens/MACs.
+            let _ = db.upsert_provider(pid.clone(), pname, ptype, pid).await;
+        });
+    }
     Ok(updated)
 }
 
@@ -488,6 +524,28 @@ pub async fn get_live_channels_page(
             )
             .await?;
             *state.xtream_live_cache.write().await = Some(fetched.clone());
+            let db = state.catalog_db.clone();
+            let pid = session.portal_id.clone();
+            let cats_opt = state.categories_cache.read().await.live.clone();
+            let items_copy = fetched.clone();
+            tauri::async_runtime::spawn(async move {
+                let cat_map: HashMap<String, String> = cats_opt
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|c| (c.id, c.title))
+                    .collect();
+                let pairs: Vec<(ChannelItem, String)> = items_copy
+                    .into_iter()
+                    .map(|ch| {
+                        let group = cat_map
+                            .get(&ch.category_id)
+                            .cloned()
+                            .unwrap_or_else(|| ch.category_id.clone());
+                        (ch, group)
+                    })
+                    .collect();
+                let _ = db.upsert_live_channels(pid, pairs).await;
+            });
             fetched
         };
         return Ok(filter_all_channels_page(&all, cat, &needle, target_page));
@@ -577,6 +635,31 @@ pub async fn get_live_channels_page(
                 items: res.items.clone(),
             },
         );
+    }
+
+    if !res.items.is_empty() {
+        let db = state.catalog_db.clone();
+        let pid = session.portal_id.clone();
+        let cats_opt = state.categories_cache.read().await.live.clone();
+        let items_copy = res.items.clone();
+        tauri::async_runtime::spawn(async move {
+            let cat_map: HashMap<String, String> = cats_opt
+                .unwrap_or_default()
+                .into_iter()
+                .map(|c| (c.id, c.title))
+                .collect();
+            let pairs: Vec<(ChannelItem, String)> = items_copy
+                .into_iter()
+                .map(|ch| {
+                    let group = cat_map
+                        .get(&ch.category_id)
+                        .cloned()
+                        .unwrap_or_else(|| ch.category_id.clone());
+                    (ch, group)
+                })
+                .collect();
+            let _ = db.upsert_live_channels(pid, pairs).await;
+        });
     }
 
     Ok(res)
@@ -1276,6 +1359,8 @@ async fn finalize_playback(
                 referer_url: normalize_portal_referer(&session.referer_url),
                 allow_insecure_tls: session.allow_insecure_tls,
                 created_at: Utc::now().timestamp(),
+                item_id: Some(item_id.clone()),
+                is_live: kind == "live",
             },
         );
     }
@@ -2507,6 +2592,68 @@ pub async fn toggle_watched_status(
         .filter(|w| w.portal_id == portal_id)
         .cloned()
         .collect())
+}
+
+#[tauri::command]
+pub async fn list_smart_collections(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SmartCollection>, String> {
+    state.catalog_db.with_conn(|conn| list_smart_collections_sync(conn)).await
+}
+
+#[tauri::command]
+pub async fn save_smart_collection(
+    state: State<'_, Arc<AppState>>,
+    id: Option<String>,
+    name: String,
+    rules_json: String,
+    sort_order: Option<i64>,
+) -> Result<SmartCollection, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            save_smart_collection_sync(conn, id.as_deref(), &name, &rules_json, sort_order)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn delete_smart_collection(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| delete_smart_collection_sync(conn, &id))
+        .await
+}
+
+#[tauri::command]
+pub async fn evaluate_smart_collection(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    provider_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<SmartCollectionChannel>, String> {
+    let max_rows = limit.unwrap_or(200);
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            evaluate_smart_collection_sync(conn, &id, provider_id.as_deref(), max_rows)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn get_channel_telemetry(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    remote_ids: Vec<String>,
+) -> Result<Vec<ChannelTelemetry>, String> {
+    state
+        .catalog_db
+        .get_channel_telemetry(provider_id, remote_ids)
+        .await
 }
 
 #[cfg(test)]

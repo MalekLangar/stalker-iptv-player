@@ -1,3 +1,4 @@
+use crate::catalog_db::CatalogDb;
 use crate::models::{
     CategoryItem, ChannelItem, MediaItem, PagedMediaResponse, PersistedStore, ProviderType,
     RawEpgEvent,
@@ -41,6 +42,8 @@ pub struct StreamTarget {
     pub referer_url: String,
     pub allow_insecure_tls: bool,
     pub created_at: i64,
+    pub item_id: Option<String>,
+    pub is_live: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -158,6 +161,7 @@ pub struct AppState {
     pub vod_req_tx: watch::Sender<u64>,
     pub series_req_tx: watch::Sender<u64>,
     pub proxy_port: u16,
+    pub catalog_db: CatalogDb,
 }
 
 impl AppState {
@@ -174,6 +178,7 @@ impl AppState {
         default_recordings_dir: PathBuf,
         initial_store: PersistedStore,
         proxy_port: u16,
+        catalog_db: CatalogDb,
     ) -> Arc<Self> {
         let (live_req_tx, _) = watch::channel(0u64);
         let (vod_req_tx, _) = watch::channel(0u64);
@@ -207,6 +212,7 @@ impl AppState {
             vod_req_tx,
             series_req_tx,
             proxy_port,
+            catalog_db,
         })
     }
 

@@ -1,3 +1,4 @@
+pub mod catalog_db;
 pub mod commands;
 pub mod downloads;
 pub mod m3u;
@@ -6,6 +7,7 @@ pub mod mpv;
 pub mod proxy;
 pub mod secrets;
 pub mod security;
+pub mod smart_collections;
 pub mod stalker;
 pub mod state;
 pub mod storage;
@@ -62,6 +64,9 @@ pub fn run() {
             let (proxy_port, state_sender) = tauri::async_runtime::block_on(start_streaming_proxy())
                 .expect("Failed to start local streaming proxy");
 
+            let catalog_db = catalog_db::CatalogDb::open_in_app_data_dir(&app_data_dir)
+                .expect("Failed to initialize catalog SQLite database");
+
             let shared_state = AppState::new(
                 http_client,
                 http_client_insecure,
@@ -74,6 +79,7 @@ pub fn run() {
                 default_recordings_dir,
                 initial_store,
                 proxy_port,
+                catalog_db,
             );
             let _ = state_sender.send(shared_state.clone());
 
@@ -149,6 +155,11 @@ pub fn run() {
             mpv::mpv_get_state,
             mpv::mpv_set_bounds,
             mpv::mpv_set_visible,
+            commands::list_smart_collections,
+            commands::save_smart_collection,
+            commands::delete_smart_collection,
+            commands::evaluate_smart_collection,
+            commands::get_channel_telemetry,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running StalkerPulse application");

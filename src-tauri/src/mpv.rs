@@ -1,3 +1,4 @@
+use crate::catalog_db::{CatalogDb, PassiveProbeSnapshot};
 use crate::downloads::DownloadManager;
 use crate::security::{
     validate_remote_http_url, validate_subtitle_path, validate_tracked_local_media_path,
@@ -12,8 +13,10 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, Once};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{watch, RwLock};
+use url::Url;
 
 const MPV_FORMAT_FLAG: c_int = 3;
 const MPV_FORMAT_INT64: c_int = 4;
@@ -315,6 +318,103 @@ impl Drop for MpvInstance {
     }
 }
 
+const PASSIVE_PROBE_MIN_ADVANCING_SECS: f64 = 5.0;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProbeTarget {
+    provider_id: String,
+    remote_id: String,
+}
+
+#[derive(Debug, Default)]
+struct PassiveProbeTracker {
+    target: Option<ProbeTarget>,
+    advancing_started_at: Option<Instant>,
+    last_pos_secs: f64,
+    last_advance_at: Option<Instant>,
+    emitted: bool,
+}
+
+impl PassiveProbeTracker {
+    fn reset(&mut self, target: Option<ProbeTarget>) {
+        self.target = target;
+        self.advancing_started_at = None;
+        self.last_pos_secs = 0.0;
+        self.last_advance_at = None;
+        self.emitted = false;
+    }
+
+    /// Returns `Some(target)` once advancing playback with `width > 0` has been sustained
+    /// for ~5 seconds without stalling. Does not emit failures on drops/offline events.
+    fn observe(
+        &mut self,
+        now: Instant,
+        active: bool,
+        paused: bool,
+        buffering: bool,
+        eof_reached: bool,
+        position_secs: f64,
+        video_width: Option<i64>,
+    ) -> Option<ProbeTarget> {
+        if self.emitted {
+            return None;
+        }
+        let target = self.target.as_ref()?;
+        let has_video = video_width.map(|w| w > 0).unwrap_or(false);
+        if !active || paused || buffering || eof_reached || !has_video {
+            return None;
+        }
+
+        let advanced = match self.advancing_started_at {
+            None => {
+                if position_secs.is_finite() && position_secs > 0.0 {
+                    self.advancing_started_at = Some(now);
+                    self.last_pos_secs = position_secs;
+                    self.last_advance_at = Some(now);
+                }
+                false
+            }
+            Some(_) => {
+                if position_secs.is_finite() && position_secs > self.last_pos_secs + 0.05 {
+                    self.last_pos_secs = position_secs;
+                    self.last_advance_at = Some(now);
+                    true
+                } else {
+                    // If playback stalled for > 2.5s without advancing time-pos, reset timer.
+                    if let Some(last) = self.last_advance_at {
+                        if now.duration_since(last) > Duration::from_millis(2500) {
+                            self.advancing_started_at = None;
+                            self.last_advance_at = None;
+                            self.last_pos_secs = position_secs.max(0.0);
+                        }
+                    }
+                    false
+                }
+            }
+        };
+
+        if advanced {
+            if let Some(started) = self.advancing_started_at {
+                if now.duration_since(started).as_secs_f64() >= PASSIVE_PROBE_MIN_ADVANCING_SECS {
+                    self.emitted = true;
+                    return Some(target.clone());
+                }
+            }
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MpvPassiveProbeReadout {
+    width: i64,
+    height: Option<i64>,
+    fps: Option<f64>,
+    video_codec: Option<String>,
+    audio_codec: Option<String>,
+    bitrate_bps: Option<i64>,
+}
+
 impl MpvInstance {
     fn check_rc(&self, rc: c_int, context: &str) -> Result<(), String> {
         if rc < 0 {
@@ -517,6 +617,42 @@ impl MpvInstance {
         (audio_tracks, subtitle_tracks)
     }
 
+    fn read_passive_probe(&self) -> Option<MpvPassiveProbeReadout> {
+        let width = self.get_property_i64("video-params/w").filter(|&w| w > 0)?;
+        let height = self.get_property_i64("video-params/h").filter(|&h| h > 0);
+        let fps = self
+            .get_property_f64("estimated-vf-fps")
+            .filter(|f| f.is_finite() && *f > 0.0);
+        let video_codec = self
+            .get_property_string("video-codec")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let audio_codec = self
+            .get_property_string("audio-codec")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let video_br = self
+            .get_property_f64("video-bitrate")
+            .filter(|b| b.is_finite() && *b > 0.0);
+        let audio_br = self
+            .get_property_f64("audio-bitrate")
+            .filter(|b| b.is_finite() && *b > 0.0);
+        let bitrate_bps = match (video_br, audio_br) {
+            (Some(v), Some(a)) => Some((v + a).round() as i64),
+            (Some(v), None) => Some(v.round() as i64),
+            (None, Some(a)) => Some(a.round() as i64),
+            (None, None) => None,
+        };
+        Some(MpvPassiveProbeReadout {
+            width,
+            height,
+            fps,
+            video_codec,
+            audio_codec,
+            bitrate_bps,
+        })
+    }
+
     fn snapshot_state(&self) -> MpvPlaybackState {
         let idle = self.get_property_flag("idle-active").unwrap_or(true);
         let eof_reached = self.get_property_flag("eof-reached").unwrap_or(false);
@@ -563,6 +699,8 @@ pub struct MpvManager {
     instance: Mutex<Option<Arc<MpvInstance>>>,
     latest_state: Arc<RwLock<MpvPlaybackState>>,
     pending_resume_secs: Arc<Mutex<Option<f64>>>,
+    probe_tracker: Arc<Mutex<PassiveProbeTracker>>,
+    catalog_db: Arc<Mutex<Option<CatalogDb>>>,
     playback_active_tx: watch::Sender<bool>,
     child_hwnd: AtomicIsize,
     bounds: Mutex<Option<MpvBounds>>,
@@ -592,6 +730,8 @@ impl MpvManager {
             instance: Mutex::new(None),
             latest_state: Arc::new(RwLock::new(MpvPlaybackState::default())),
             pending_resume_secs: Arc::new(Mutex::new(None)),
+            probe_tracker: Arc::new(Mutex::new(PassiveProbeTracker::default())),
+            catalog_db: Arc::new(Mutex::new(None)),
             playback_active_tx,
             child_hwnd: AtomicIsize::new(0),
             bounds: Mutex::new(None),
@@ -693,6 +833,8 @@ impl MpvManager {
     fn spawn_event_loop(&self, app: AppHandle, instance: Arc<MpvInstance>) {
         let state_store = Arc::clone(&self.latest_state);
         let pending_resume = Arc::clone(&self.pending_resume_secs);
+        let probe_tracker = Arc::clone(&self.probe_tracker);
+        let catalog_db_slot = Arc::clone(&self.catalog_db);
         let playback_tx = self.playback_active_tx.clone();
         let _ = std::thread::Builder::new()
             .name("mpv-event-loop".to_string())
@@ -748,6 +890,45 @@ impl MpvManager {
 
                     let is_active = snapshot.active;
                     let _ = playback_tx.send(is_active);
+
+                    if is_active {
+                        let ready_target = probe_tracker.lock().ok().and_then(|mut tracker| {
+                            tracker.observe(
+                                Instant::now(),
+                                snapshot.active,
+                                snapshot.paused,
+                                snapshot.buffering,
+                                snapshot.eof_reached,
+                                snapshot.position_secs,
+                                snapshot.video_width,
+                            )
+                        });
+                        if let Some(target) = ready_target {
+                            if let (Some(db), Some(readout)) = (
+                                catalog_db_slot.lock().ok().and_then(|g| g.clone()),
+                                instance.read_passive_probe(),
+                            ) {
+                                let app_emit = app.clone();
+                                let snapshot_probe = PassiveProbeSnapshot {
+                                    provider_id: target.provider_id,
+                                    remote_id: target.remote_id,
+                                    width: readout.width,
+                                    height: readout.height,
+                                    fps: readout.fps,
+                                    video_codec: readout.video_codec,
+                                    audio_codec: readout.audio_codec,
+                                    bitrate_bps: readout.bitrate_bps,
+                                };
+                                tauri::async_runtime::spawn(async move {
+                                    if let Ok(Some(saved)) =
+                                        db.record_mpv_passive_telemetry(snapshot_probe).await
+                                    {
+                                        let _ = app_emit.emit("catalog://telemetry-updated", &saved);
+                                    }
+                                });
+                            }
+                        }
+                    }
 
                     if let Ok(mut guard) = state_store.try_write() {
                         *guard = snapshot.clone();
@@ -1075,6 +1256,15 @@ pub async fn mpv_play(
     if let Ok(mut pending) = mpv.pending_resume_secs.lock() {
         *pending = valid_start;
     }
+
+    // Resolve live channel target for passive probing from local proxy stream_registry.
+    let probe_target = resolve_probe_target_from_url(&state, &validated_target).await;
+    if let Ok(mut db_slot) = mpv.catalog_db.lock() {
+        *db_slot = Some(state.catalog_db.clone());
+    }
+    if let Ok(mut tracker) = mpv.probe_tracker.lock() {
+        tracker.reset(probe_target);
+    }
     if let Some(start) = valid_start {
         let _ = instance.set_property_string("start", &format!("{start:.3}"));
     } else {
@@ -1198,6 +1388,9 @@ pub async fn mpv_stop(
 ) -> Result<(), String> {
     let _ = mpv.apply_window_visibility(&app, false);
     let _ = mpv.playback_active_tx.send(false);
+    if let Ok(mut tracker) = mpv.probe_tracker.lock() {
+        tracker.reset(None);
+    }
     if let Ok(instance) = mpv.get_active_instance() {
         let _ = instance.command(&["stop"]);
         let mut snapshot = instance.snapshot_state();
@@ -1267,4 +1460,108 @@ pub async fn mpv_set_visible(
     visible: bool,
 ) -> Result<(), String> {
     mpv.apply_window_visibility(&app, visible)
+}
+
+async fn resolve_probe_target_from_url(state: &AppState, url_str: &str) -> Option<ProbeTarget> {
+    let parsed = Url::parse(url_str).ok()?;
+    let stream_id = parsed
+        .query_pairs()
+        .find(|(k, _)| k == "stream_id")
+        .map(|(_, v)| v.into_owned())?;
+    let reg = state.stream_registry.read().await;
+    let entry = reg.get(&stream_id)?;
+    if !entry.is_live {
+        return None;
+    }
+    let remote_id = entry.item_id.as_ref()?.clone();
+    if entry.portal_id.is_empty() || remote_id.is_empty() {
+        return None;
+    }
+    Some(ProbeTarget {
+        provider_id: entry.portal_id.clone(),
+        remote_id,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn passive_probe_tracker_requires_5s_advancing_playback_with_width() {
+        let mut tracker = PassiveProbeTracker::default();
+        let target = ProbeTarget {
+            provider_id: "p1".to_string(),
+            remote_id: "ch1".to_string(),
+        };
+        tracker.reset(Some(target.clone()));
+        let t0 = Instant::now();
+
+        // Zero/missing width never triggers.
+        assert!(tracker
+            .observe(t0, true, false, false, false, 1.0, Some(0))
+            .is_none());
+        assert!(tracker
+            .observe(t0 + Duration::from_secs(1), true, false, false, false, 2.0, None)
+            .is_none());
+
+        // Advancing with width > 0 starts timer at t+2s.
+        assert!(tracker
+            .observe(
+                t0 + Duration::from_secs(2),
+                true,
+                false,
+                false,
+                false,
+                2.0,
+                Some(1920)
+            )
+            .is_none());
+        // Not yet 5s elapsed.
+        assert!(tracker
+            .observe(
+                t0 + Duration::from_secs(6),
+                true,
+                false,
+                false,
+                false,
+                6.0,
+                Some(1920)
+            )
+            .is_none());
+        // Buffering/paused does not trigger.
+        assert!(tracker
+            .observe(
+                t0 + Duration::from_secs(7),
+                true,
+                false,
+                true,
+                false,
+                7.0,
+                Some(1920)
+            )
+            .is_none());
+        // 5s of advancing playback with width > 0 triggers exactly once.
+        let hit = tracker.observe(
+            t0 + Duration::from_secs(7),
+            true,
+            false,
+            false,
+            false,
+            7.0,
+            Some(1920),
+        );
+        assert_eq!(hit, Some(target));
+        assert!(tracker
+            .observe(
+                t0 + Duration::from_secs(9),
+                true,
+                false,
+                false,
+                false,
+                9.0,
+                Some(1920)
+            )
+            .is_none());
+    }
 }

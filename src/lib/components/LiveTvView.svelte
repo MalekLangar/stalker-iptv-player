@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, tick, untrack } from 'svelte';
+  import { listen, type UnlistenFn } from '@tauri-apps/api/event';
   import {
     Search,
     Play,
@@ -18,11 +19,13 @@
     SlidersHorizontal,
     Lock,
     Unlock,
+    Sparkles,
   } from 'lucide-svelte';
   import {
     api,
     applyCategoryPrefsFrontend,
     formatOffsetLabel,
+    formatResolutionBadge,
     isCategoryPinProtected,
     markImageFailed,
     pruneRecord,
@@ -34,10 +37,12 @@
     CategoryPref,
     ChannelEpgSummary,
     ChannelItem,
+    ChannelTelemetry,
     EpgProgram,
     FavoriteItem,
     PortalProfile,
     RecordingEntry,
+    SmartCollection,
   } from '../types';
   import VirtualList from './VirtualList.svelte';
   import MiniPlayer from './MiniPlayer.svelte';
@@ -70,6 +75,10 @@
   let pinModalOpen = $state(false);
   let catManagerOpen = $state(false);
   let favoritesOnly = $state(false);
+  let smartCollections: SmartCollection[] = $state([]);
+  let activeSmartCollectionId: string | null = $state(null);
+  let telemetryByChannelId: Record<string, ChannelTelemetry> = $state({});
+  let unlistenTelemetry: UnlistenFn | null = null;
   let categoryFilter = $state('');
   let selectedCategoryId = $state('*');
   let channelSearch = $state('');
@@ -135,7 +144,18 @@
     });
   });
 
+  void listen<ChannelTelemetry>('catalog://telemetry-updated', (event) => {
+    const t = event.payload;
+    if (t && t.provider_id === portal.id) {
+      telemetryByChannelId = { ...telemetryByChannelId, [t.remote_id]: t };
+    }
+  }).then((fn) => {
+    unlistenTelemetry = fn;
+  });
+
   onDestroy(() => {
+    unlistenTelemetry?.();
+    unlistenTelemetry = null;
     clearInterval(epgTickInterval);
     if (searchTimer) clearTimeout(searchTimer);
     if (hoverEpgTimer) clearTimeout(hoverEpgTimer);
@@ -198,6 +218,8 @@
 
   async function initLiveTv() {
     favoritesOnly = false;
+    activeSmartCollectionId = null;
+    telemetryByChannelId = {};
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -219,6 +241,9 @@
         api.hasParentalPin().then((has) => {
           if (seq === requestId) pinEnabled = has;
         }),
+        api.listSmartCollections().then((cols) => {
+          if (seq === requestId) smartCollections = cols;
+        }).catch(() => {}),
         fetchLivePage(1, true, seq, '*', ''),
       ]);
     } catch (err) {
@@ -254,6 +279,7 @@
       return;
     }
     favoritesOnly = false;
+    activeSmartCollectionId = null;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -303,6 +329,7 @@
       if (!selectedChannel && res.items.length > 0) {
         selectChannel(res.items[0]);
       }
+      void refreshTelemetryForIds(res.items.map((item) => item.id));
       scheduleVisibleEpg(startOffset, Math.min(endOffset, startOffset + 10));
     } catch (err) {
       if (seq === requestId) {
@@ -567,8 +594,94 @@
     return now - prog.start_ts <= maxHours * 3600;
   }
 
+  async function refreshTelemetryForIds(ids: string[]) {
+    const missing = ids.filter((id) => Boolean(id) && !telemetryByChannelId[id]);
+    if (missing.length === 0) return;
+    try {
+      const rows = await api.getChannelTelemetry(portal.id, missing);
+      if (rows.length === 0) return;
+      const next = { ...telemetryByChannelId };
+      for (const row of rows) {
+        next[row.remote_id] = row;
+      }
+      telemetryByChannelId = next;
+    } catch {}
+  }
+
+  async function selectSmartCollection(col: SmartCollection) {
+    if (activeSmartCollectionId === col.id) {
+      activeSmartCollectionId = null;
+      await resetAndLoad(selectedCategoryId, debouncedSearch);
+      return;
+    }
+    favoritesOnly = false;
+    activeSmartCollectionId = col.id;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    const seq = ++requestId;
+    resetListState();
+    loadingPage = true;
+    try {
+      const rows = await api.evaluateSmartCollection({
+        id: col.id,
+        providerId: portal.id,
+        limit: 200,
+      });
+      if (seq !== requestId) return;
+      const nextSlots: Record<number, ChannelItem> = {};
+      const nextTel: Record<string, ChannelTelemetry> = { ...telemetryByChannelId };
+      rows.forEach((r, idx) => {
+        nextSlots[idx] = {
+          id: r.remote_id,
+          number: String(idx + 1),
+          name: r.raw_name,
+          logo: r.logo_url,
+          category_id: '*',
+          cmd: r.cmd,
+          has_archive: r.has_catchup,
+          archive_duration_hours: r.archive_duration_hours,
+        };
+        if (r.status === 'alive' && r.height) {
+          nextTel[r.remote_id] = {
+            provider_channel_id: r.provider_channel_id,
+            provider_id: r.provider_id,
+            remote_id: r.remote_id,
+            status: r.status,
+            width: r.width,
+            height: r.height,
+            fps: r.fps,
+            video_codec: r.video_codec,
+            audio_codec: r.audio_codec,
+            bitrate_bps: r.bitrate_bps,
+            source: r.source,
+            last_probed_at: null,
+            last_alive_at: null,
+            consecutive_failures: 0,
+            cooldown_until: 0,
+            last_error: null,
+            advertised_res: r.advertised_res,
+            is_fake_4k: r.is_fake_4k,
+          };
+        }
+      });
+      telemetryByChannelId = nextTel;
+      channelSlots = nextSlots;
+      loadedCount = rows.length;
+      totalChannels = rows.length;
+      hasMore = false;
+      virtualListRef?.scrollToTop();
+    } catch (err) {
+      if (seq === requestId) onNotify(String(err), true);
+    } finally {
+      if (seq === requestId) loadingPage = false;
+    }
+  }
+
   function toggleFavoritesFilter() {
     favoritesOnly = !favoritesOnly;
+    activeSmartCollectionId = null;
     if (favoritesOnly) {
       const favChannels: ChannelItem[] = favorites
         .filter((f) => f.portal_id === portal.id && f.kind === 'live')
@@ -680,11 +793,34 @@
         </span>
         <span class="font-mono text-[10px]">{favoriteIds.size}</span>
       </button>
+
+      {#if smartCollections.length > 0}
+        <div class="pt-1 space-y-1">
+          <div class="flex items-center gap-1 px-0.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
+            <Sparkles class="h-3 w-3 text-accent-400" />
+            Smart Collections
+          </div>
+          <div class="flex flex-wrap gap-1">
+            {#each smartCollections as col (col.id)}
+              {@const scActive = activeSmartCollectionId === col.id}
+              <button
+                type="button"
+                onclick={() => selectSmartCollection(col)}
+                class="rounded-md border px-2 py-0.5 text-[10px] font-medium transition-colors {scActive
+                  ? 'border-accent-500/60 bg-accent-500/20 text-accent-200'
+                  : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-surface-600 hover:text-white'}"
+              >
+                {col.name}
+              </button>
+            {/each}
+          </div>
+        </div>
+      {/if}
     </div>
 
     <div class="flex-1 h-full min-h-0 overflow-y-auto overscroll-contain p-2 space-y-0.5">
       {#each filteredCategories as cat (cat.id)}
-        {@const active = !favoritesOnly && !debouncedSearch && cat.id === selectedCategoryId}
+        {@const active = !favoritesOnly && !activeSmartCollectionId && !debouncedSearch && cat.id === selectedCategoryId}
         {@const locked = isCategoryPinProtected(cat, categoryPrefs, pinEnabled) && !pinUnlocked}
         <button
           onclick={() => selectCategory(cat.id)}
@@ -754,6 +890,7 @@
             {@const isSelected = selectedChannel?.id === ch.id}
             {@const summary = batchEpg[ch.id]}
             {@const logoUrl = trackThumbnailUrl(ch.logo)}
+            {@const resBadge = formatResolutionBadge(telemetryByChannelId[ch.id])}
             <div
               role="button"
               tabindex="0"
@@ -795,6 +932,15 @@
               <div class="min-w-0 flex-1">
                 <div class="flex items-center gap-1.5">
                   <span class="truncate line-clamp-1 text-xs font-semibold text-slate-100">{ch.name}</span>
+                  {#if resBadge}
+                    <span
+                      class="shrink-0 rounded px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase {resBadge.isFake4k
+                        ? 'bg-rose-500/20 text-rose-300'
+                        : 'bg-emerald-500/15 text-emerald-300'}"
+                    >
+                      {resBadge.label}
+                    </span>
+                  {/if}
                   {#if ch.has_archive}
                     <span class="shrink-0 rounded bg-sky-500/15 px-1.5 py-0.5 text-[9px] font-semibold uppercase text-sky-300">
                       Catch-Up
@@ -930,6 +1076,7 @@
 
     {#if selectedChannel}
       {@const detailLogo = trackThumbnailUrl(selectedChannel.logo)}
+      {@const detailResBadge = formatResolutionBadge(telemetryByChannelId[selectedChannel.id])}
       <!-- Separate Live TV Channel Action Toolbar Container -->
       <div class="shrink-0 rounded-xl border border-surface-700/80 bg-surface-900 p-3.5">
         <div class="flex items-start justify-between gap-3">
@@ -951,8 +1098,17 @@
               />
             {/if}
             <div class="min-w-0">
-              <div class="text-xs font-mono text-accent-400">
-                Channel {selectedChannel.number}
+              <div class="flex items-center gap-2 text-xs font-mono text-accent-400">
+                <span>Channel {selectedChannel.number}</span>
+                {#if detailResBadge}
+                  <span
+                    class="rounded px-1.5 py-0.5 text-[10px] font-semibold uppercase {detailResBadge.isFake4k
+                      ? 'bg-rose-500/20 text-rose-300'
+                      : 'bg-emerald-500/15 text-emerald-300'}"
+                  >
+                    {detailResBadge.label}
+                  </span>
+                {/if}
               </div>
               <h3 class="truncate text-base font-bold text-white">{selectedChannel.name}</h3>
             </div>

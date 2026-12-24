@@ -361,3 +361,58 @@ export interface DownloadEnqueueRequest {
   streamCmdOrUrl: string;
   episodeMeta?: EpisodeItem | null;
 }
+
+export interface ChannelTelemetry {
+  provider_channel_id: string;
+  provider_id: string;
+  remote_id: string;
+  status: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  bitrate_bps: number | null;
+  source: string;
+  last_probed_at: number | null;
+  last_alive_at: number | null;
+  consecutive_failures: number;
+  cooldown_until: number;
+  last_error: string | null;
+  advertised_res: number | null;
+  is_fake_4k: boolean;
+}
+
+export interface SmartCollection {
+  id: string;
+  name: string;
+  rules_json: string;
+  is_builtin: boolean;
+  sort_order: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface SmartCollectionChannel {
+  provider_channel_id: string;
+  provider_id: string;
+  remote_id: string;
+  canonical_channel_id: string;
+  raw_name: string;
+  group_name: string;
+  logo_url: string | null;
+  cmd: string;
+  advertised_res: number | null;
+  has_catchup: boolean;
+  archive_duration_hours: number | null;
+  linked_count: number;
+  status: string;
+  width: number | null;
+  height: number | null;
+  fps: number | null;
+  video_codec: string | null;
+  audio_codec: string | null;
+  bitrate_bps: number | null;
+  source: string;
+  is_fake_4k: boolean;
+}
