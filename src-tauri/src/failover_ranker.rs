@@ -256,7 +256,9 @@ pub fn load_failover_candidates_for_channel_sync(
              INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
              LEFT JOIN providers p ON p.id = pc.provider_id
              LEFT JOIN probe_telemetry pt ON pt.provider_channel_id = pc.id
-             WHERE pc.canonical_channel_id = ?1 AND pc.is_active = 1",
+             WHERE pc.canonical_channel_id = ?1
+               AND pc.provider_id = cc.provider_id
+               AND pc.is_active = 1",
         )
         .map_err(|e| format!("Failed to prepare failover candidates query: {e}"))?;
 

@@ -11,16 +11,32 @@
     ArrowRight,
   } from 'lucide-svelte';
   import { api } from '../api';
-  import type { LinkedGroupDto, MatchCandidateDto } from '../types';
+  import type { LinkedGroupDto, MatchCandidateDto, UnmergeSummary } from '../types';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
     open: boolean;
+    providerId: string;
+    providerName: string;
+    channelMergingEnabled?: boolean;
+    onToggleChannelMerging?: (enabled: boolean) => Promise<void> | void;
+    onUnmergeAll?: (summary: UnmergeSummary) => Promise<void> | void;
     onClose: () => void;
     onNotify: (msg: string, isError?: boolean) => void;
     onPendingCountChange?: (count: number) => void;
   }
 
-  let { open, onClose, onNotify, onPendingCountChange }: Props = $props();
+  let {
+    open,
+    providerId,
+    providerName,
+    channelMergingEnabled = true,
+    onToggleChannelMerging,
+    onUnmergeAll,
+    onClose,
+    onNotify,
+    onPendingCountChange,
+  }: Props = $props();
 
   let activeTab: 'pending' | 'linked' = $state('pending');
   let candidates: MatchCandidateDto[] = $state([]);
@@ -31,6 +47,9 @@
   let manualSourceId = $state('');
   let manualTargetId = $state('');
   let errorMsg: string | null = $state(null);
+  let confirmUnmergeAllOpen = $state(false);
+  let unmergingAll = $state(false);
+  let togglingMerge = $state(false);
 
   $effect(() => {
     if (open) {
@@ -58,13 +77,61 @@
         api.listMatchCandidates({ statusFilter: 'pending', limit: 200 }),
         api.listLinkedGroups(150),
       ]);
-      candidates = pending;
-      linkedGroups = groups;
-      onPendingCountChange?.(pending.length);
+      // Single-provider UI safety: only show candidates & groups belonging to active provider
+      const filteredPending = pending.filter(
+        (c) => c.source_provider_id === providerId
+      );
+      const filteredGroups = groups
+        .map((g) => ({
+          ...g,
+          sources: g.sources.filter((s) => s.provider_id === providerId),
+        }))
+        .filter((g) => g.sources.length >= 2);
+      candidates = filteredPending;
+      linkedGroups = filteredGroups;
+      onPendingCountChange?.(filteredPending.length);
     } catch (err) {
       errorMsg = String(err);
     } finally {
       loading = false;
+    }
+  }
+
+  async function handleToggleMerging(next: boolean) {
+    if (!onToggleChannelMerging) return;
+    togglingMerge = true;
+    errorMsg = null;
+    try {
+      await onToggleChannelMerging(next);
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      togglingMerge = false;
+    }
+  }
+
+  async function handleConfirmUnmergeAll() {
+    unmergingAll = true;
+    errorMsg = null;
+    try {
+      const summary = await api.unmergeAllChannels(providerId);
+      confirmUnmergeAllOpen = false;
+      manualSourceId = '';
+      manualTargetId = '';
+      candidates = [];
+      linkedGroups = [];
+      onPendingCountChange?.(0);
+      onNotify(
+        summary.affected_groups > 0
+          ? `Split ${summary.affected_groups} merged group${summary.affected_groups === 1 ? '' : 's'} into ${summary.affected_feeds} individual channel${summary.affected_feeds === 1 ? '' : 's'}`
+          : 'No merged channel groups found. Channel merging turned off.'
+      );
+      await onUnmergeAll?.(summary);
+      onClose();
+    } catch (err) {
+      errorMsg = String(err);
+    } finally {
+      unmergingAll = false;
     }
   }
 
@@ -167,7 +234,14 @@
         <div class="flex items-center gap-2.5">
           <GitMerge class="h-4 w-4 text-accent-400" />
           <div>
-            <h2 class="text-sm font-bold text-white">Review Possible Duplicates</h2>
+            <div class="flex flex-wrap items-center gap-2">
+              <h2 class="text-sm font-bold text-white">Review Possible Duplicates</h2>
+              <span
+                class="rounded-md border border-accent-500/30 bg-accent-500/10 px-2 py-0.5 text-[10px] font-semibold text-accent-300"
+              >
+                Merging within: {providerName} only
+              </span>
+            </div>
             <p class="text-[11px] text-slate-400">
               Accept, reject, merge, unmerge, or pin preferred failover sources.
             </p>
@@ -178,7 +252,10 @@
           <button
             type="button"
             onclick={handleRunMatcher}
-            disabled={scanning}
+            disabled={scanning || !channelMergingEnabled}
+            title={channelMergingEnabled
+              ? 'Scan for duplicate channels within the active provider'
+              : 'Enable Channel Merging first to run the matcher'}
             class="flex items-center gap-1.5 rounded-xl border border-accent-500/40 bg-accent-500/15 px-3 py-1.5 text-xs font-semibold text-accent-200 hover:bg-accent-500/25 disabled:opacity-50"
           >
             <RefreshCw class="h-3.5 w-3.5 {scanning ? 'animate-spin' : ''}" />
@@ -195,27 +272,45 @@
       </div>
 
       <!-- Tabs -->
-      <div class="flex items-center gap-2 border-b border-surface-800 bg-surface-950/60 px-5 py-2">
-        <button
-          type="button"
-          onclick={() => (activeTab = 'pending')}
-          class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors {activeTab ===
-          'pending'
-            ? 'bg-accent-500/20 text-accent-200'
-            : 'text-slate-400 hover:bg-surface-800 hover:text-white'}"
-        >
-          Pending Matches ({candidates.length})
-        </button>
-        <button
-          type="button"
-          onclick={() => (activeTab = 'linked')}
-          class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors {activeTab ===
-          'linked'
-            ? 'bg-accent-500/20 text-accent-200'
-            : 'text-slate-400 hover:bg-surface-800 hover:text-white'}"
-        >
-          Linked Groups ({linkedGroups.length})
-        </button>
+      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-surface-800 bg-surface-950/60 px-5 py-2">
+        <div class="flex items-center gap-2">
+          <button
+            type="button"
+            onclick={() => (activeTab = 'pending')}
+            class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors {activeTab ===
+            'pending'
+              ? 'bg-accent-500/20 text-accent-200'
+              : 'text-slate-400 hover:bg-surface-800 hover:text-white'}"
+          >
+            Pending Matches ({candidates.length})
+          </button>
+          <button
+            type="button"
+            onclick={() => (activeTab = 'linked')}
+            class="rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors {activeTab ===
+            'linked'
+              ? 'bg-accent-500/20 text-accent-200'
+              : 'text-slate-400 hover:bg-surface-800 hover:text-white'}"
+          >
+            Linked Groups ({linkedGroups.length})
+          </button>
+        </div>
+
+        {#if onToggleChannelMerging}
+          <label
+            class="flex cursor-pointer items-center gap-2 rounded-lg border border-surface-700 bg-surface-900 px-2.5 py-1 text-[11px] text-slate-300 select-none"
+            title="Turning off pauses merging without deleting saved groups"
+          >
+            <input
+              type="checkbox"
+              checked={channelMergingEnabled}
+              disabled={togglingMerge}
+              onchange={(e) => handleToggleMerging((e.currentTarget as HTMLInputElement).checked)}
+              class="h-3.5 w-3.5 accent-accent-500"
+            />
+            <span>Channel Merging</span>
+          </label>
+        {/if}
       </div>
 
       <!-- Body -->
@@ -427,7 +522,16 @@
       </div>
 
       <!-- Footer -->
-      <div class="flex items-center justify-end border-t border-surface-700 px-5 py-3">
+      <div class="flex items-center justify-between gap-2 border-t border-surface-700 px-5 py-3">
+        <button
+          type="button"
+          disabled={loading || unmergingAll}
+          onclick={() => (confirmUnmergeAllOpen = true)}
+          class="flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+        >
+          <Unlink2 class="h-3.5 w-3.5" />
+          Unmerge All Channels
+        </button>
         <button
           type="button"
           onclick={onClose}
@@ -438,4 +542,18 @@
       </div>
     </div>
   </div>
+
+  <ConfirmDialog
+    open={confirmUnmergeAllOpen}
+    title="Unmerge All Channels?"
+    message={`This will split all merged channel groups for "${providerName}" back into individual channels.`}
+    details={[
+      'Health and resolution stats (probe telemetry) will be kept intact.',
+      'Channel Merging will be turned off so sync will not re-merge them.',
+    ]}
+    confirmLabel="Unmerge All Channels"
+    busy={unmergingAll}
+    onCancel={() => (confirmUnmergeAllOpen = false)}
+    onConfirm={handleConfirmUnmergeAll}
+  />
 {/if}

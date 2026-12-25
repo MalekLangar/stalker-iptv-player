@@ -1,4 +1,5 @@
 pub mod catalog_db;
+pub mod category_normalizer;
 pub mod channel_matcher;
 pub mod channel_normalizer;
 pub mod commands;
@@ -69,6 +70,13 @@ pub fn run() {
 
             let catalog_db = catalog_db::CatalogDb::open_in_app_data_dir(&app_data_dir)
                 .expect("Failed to initialize catalog SQLite database");
+
+            if initial_store.settings.category_unification_enabled {
+                let db_for_backfill = catalog_db.clone();
+                let _ = tauri::async_runtime::block_on(
+                    db_for_backfill.backfill_categories_from_provider_channels(),
+                );
+            }
 
             let shared_state = AppState::new(
                 http_client,
@@ -174,6 +182,19 @@ pub fn run() {
             commands::get_canonical_channel,
             commands::switch_channel_feed,
             commands::failover_switch_channel,
+            commands::list_unified_categories,
+            commands::list_provider_categories,
+            commands::list_unified_category_channels,
+            commands::merge_categories,
+            commands::rename_canonical_category,
+            commands::set_category_hidden,
+            commands::create_custom_category,
+            commands::assign_channel_category,
+            commands::resync_auto_categories,
+            commands::get_grouping_settings,
+            commands::set_grouping_settings,
+            commands::unmerge_all_channels,
+            commands::unmerge_all_categories,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running StalkerPulse application");

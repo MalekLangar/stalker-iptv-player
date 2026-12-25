@@ -174,6 +174,10 @@ pub struct AppSettings {
     pub proxy_vlc_streams: bool,
     #[serde(default)]
     pub recordings_dir: Option<String>,
+    #[serde(default = "default_true")]
+    pub channel_merging_enabled: bool,
+    #[serde(default = "default_true")]
+    pub category_unification_enabled: bool,
 }
 
 impl AppSettings {
@@ -202,6 +206,8 @@ impl Default for AppSettings {
             auto_refresh_epg_secs: 300,
             proxy_vlc_streams: true,
             recordings_dir: None,
+            channel_merging_enabled: true,
+            category_unification_enabled: true,
         }
     }
 }

@@ -3,10 +3,11 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { check, type Update } from '@tauri-apps/plugin-updater';
-  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download, FolderOpen } from 'lucide-svelte';
+  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download, FolderOpen, Layers, GitMerge, Unlink2 } from 'lucide-svelte';
   import { api, formatOffsetLabel } from '../api';
   import type { AppSettings, DefaultPlayer, PortalProfile, VlcStatus } from '../types';
   import PinModal from './PinModal.svelte';
+  import ConfirmDialog from './ConfirmDialog.svelte';
 
   interface Props {
     settings: AppSettings;
@@ -46,6 +47,14 @@
   let appVersion = $state('1.0.0');
   let checkingUpdates = $state(false);
   let saving = $state(false);
+  let groupingBusy = $state(false);
+  let confirmUnmergeChannelsOpen = $state(false);
+  let confirmUnmergeCategoriesOpen = $state(false);
+  let unmergingChannels = $state(false);
+  let unmergingCategories = $state(false);
+
+  let categoryUnificationEnabled = $derived(settings.category_unification_enabled ?? true);
+  let channelMergingEnabled = $derived(settings.channel_merging_enabled ?? true);
 
   $effect(() => {
     defaultPlayer = resolvePlayerSetting(settings);
@@ -114,6 +123,8 @@
         auto_refresh_epg_secs: settings.auto_refresh_epg_secs,
         proxy_vlc_streams: proxyVlcStreams,
         recordings_dir: recordingsDir.trim() ? recordingsDir.trim() : null,
+        channel_merging_enabled: settings.channel_merging_enabled ?? true,
+        category_unification_enabled: settings.category_unification_enabled ?? true,
       });
       onSettingsUpdated(updated);
       vlcStatus = await api.checkVlcStatus();
@@ -133,6 +144,92 @@
       onNotify(`EPG offset updated to ${formatOffsetLabel(saved)}`);
     } catch (err) {
       onNotify(String(err), true);
+    }
+  }
+
+  async function toggleCategoryUnification(next: boolean) {
+    groupingBusy = true;
+    try {
+      const res = await api.setGroupingSettings({ categoryUnificationEnabled: next });
+      onSettingsUpdated({
+        ...settings,
+        channel_merging_enabled: res.channel_merging_enabled,
+        category_unification_enabled: res.category_unification_enabled,
+      });
+      onNotify(
+        next
+          ? 'Category Unification enabled'
+          : 'Category Unification paused — using raw categories (saved merges kept)'
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      groupingBusy = false;
+    }
+  }
+
+  async function toggleChannelMerging(next: boolean) {
+    groupingBusy = true;
+    try {
+      const res = await api.setGroupingSettings({ channelMergingEnabled: next });
+      onSettingsUpdated({
+        ...settings,
+        channel_merging_enabled: res.channel_merging_enabled,
+        category_unification_enabled: res.category_unification_enabled,
+      });
+      onNotify(
+        next
+          ? 'Channel Merging enabled'
+          : 'Channel Merging paused — showing 1 row per feed (saved merges kept)'
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      groupingBusy = false;
+    }
+  }
+
+  async function handleUnmergeAllChannels() {
+    if (!activePortal) return;
+    unmergingChannels = true;
+    try {
+      const summary = await api.unmergeAllChannels(activePortal.id);
+      onSettingsUpdated({
+        ...settings,
+        channel_merging_enabled: summary.setting_enabled,
+      });
+      confirmUnmergeChannelsOpen = false;
+      onNotify(
+        summary.affected_groups > 0
+          ? `Split ${summary.affected_groups} merged group${summary.affected_groups === 1 ? '' : 's'} into ${summary.affected_feeds} individual channel${summary.affected_feeds === 1 ? '' : 's'}`
+          : 'No merged channel groups found. Channel merging turned off.'
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      unmergingChannels = false;
+    }
+  }
+
+  async function handleUnmergeAllCategories() {
+    if (!activePortal) return;
+    unmergingCategories = true;
+    try {
+      const summary = await api.unmergeAllCategories(activePortal.id, null);
+      onSettingsUpdated({
+        ...settings,
+        category_unification_enabled: summary.setting_enabled,
+      });
+      confirmUnmergeCategoriesOpen = false;
+      onNotify(
+        summary.affected_groups > 0
+          ? `Split ${summary.affected_groups} unified categor${summary.affected_groups === 1 ? 'y' : 'ies'} into ${summary.affected_feeds} raw categor${summary.affected_feeds === 1 ? 'y' : 'ies'}`
+          : 'No unified categories found. Category unification turned off.'
+      );
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      unmergingCategories = false;
     }
   }
 </script>
@@ -320,6 +417,85 @@
       </section>
     {/if}
 
+    <section class="rounded-2xl border border-surface-700 bg-surface-900 p-5 space-y-4">
+      <div class="flex items-center gap-2">
+        <Layers class="h-4 w-4 text-accent-400" />
+        <div>
+          <h2 class="text-sm font-bold text-white">Grouping & Merging</h2>
+          <p class="text-[11px] text-slate-400">
+            Control optional category unification and duplicate channel merging. Turning a toggle off is non-destructive and pauses the feature without deleting saved merges.
+          </p>
+        </div>
+      </div>
+
+      <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-surface-800 bg-surface-850 p-3.5">
+        <div>
+          <div class="text-xs font-semibold text-white">Enable Category Unification</div>
+          <div class="text-[11px] text-slate-400">
+            When off, pauses unification and uses raw categories in <span class="font-medium text-slate-300">By Provider</span> mode. Saved category merges are kept until you choose Unmerge All.
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          checked={categoryUnificationEnabled}
+          disabled={groupingBusy}
+          onchange={(e) => toggleCategoryUnification((e.currentTarget as HTMLInputElement).checked)}
+          class="h-4 w-4 shrink-0 accent-accent-500"
+        />
+      </label>
+
+      <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-surface-800 bg-surface-850 p-3.5">
+        <div>
+          <div class="text-xs font-semibold text-white">Enable Channel Merging</div>
+          <div class="text-[11px] text-slate-400">
+            When off, shows 1 row per channel with resolution badges intact and hides the multi-feed switcher. Saved channel merges are kept until you choose Unmerge All.
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          checked={channelMergingEnabled}
+          disabled={groupingBusy}
+          onchange={(e) => toggleChannelMerging((e.currentTarget as HTMLInputElement).checked)}
+          class="h-4 w-4 shrink-0 accent-accent-500"
+        />
+      </label>
+
+      <div class="rounded-xl border border-surface-800 bg-surface-850/70 p-3.5 space-y-2.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <div class="text-xs font-semibold text-slate-200">Bulk Reset (Active Provider)</div>
+            <div class="text-[11px] text-slate-400">
+              {#if activePortal}
+                Applies only to <span class="font-semibold text-slate-200">{activePortal.name}</span>.
+              {:else}
+                Connect a provider to unmerge its channels or categories.
+              {/if}
+            </div>
+          </div>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button
+            type="button"
+            disabled={!activePortal || unmergingChannels}
+            onclick={() => (confirmUnmergeChannelsOpen = true)}
+            class="flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+          >
+            <Unlink2 class="h-3.5 w-3.5" />
+            Unmerge All Channels...
+          </button>
+          <button
+            type="button"
+            disabled={!activePortal || unmergingCategories}
+            onclick={() => (confirmUnmergeCategoriesOpen = true)}
+            class="flex items-center gap-1.5 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-semibold text-rose-200 hover:bg-rose-500/20 disabled:opacity-50"
+          >
+            <GitMerge class="h-3.5 w-3.5" />
+            Unmerge All Categories...
+          </button>
+        </div>
+      </div>
+    </section>
+
     <section class="rounded-2xl border border-surface-700 bg-surface-900 p-5 space-y-3">
       <div class="flex items-center justify-between">
         <div class="flex items-center gap-2">
@@ -440,4 +616,32 @@
       return ok;
     }
   }}
+/>
+
+<ConfirmDialog
+  open={confirmUnmergeChannelsOpen}
+  title="Unmerge All Channels?"
+  message={`This will split all merged channel groups for "${activePortal?.name ?? 'the active provider'}" back into individual channels.`}
+  details={[
+    'Health and resolution stats (probe telemetry) will be kept intact.',
+    'Channel Merging will be turned off automatically so sync will not re-merge them.',
+  ]}
+  confirmLabel="Unmerge All Channels"
+  busy={unmergingChannels}
+  onCancel={() => (confirmUnmergeChannelsOpen = false)}
+  onConfirm={handleUnmergeAllChannels}
+/>
+
+<ConfirmDialog
+  open={confirmUnmergeCategoriesOpen}
+  title="Unmerge All Categories?"
+  message={`This will split all unified categories for "${activePortal?.name ?? 'the active provider'}" back into original raw categories.`}
+  details={[
+    'Manual channel category overrides will be cleared.',
+    'Category Unification will be turned off automatically so sync will not re-unify them.',
+  ]}
+  confirmLabel="Unmerge All Categories"
+  busy={unmergingCategories}
+  onCancel={() => (confirmUnmergeCategoriesOpen = false)}
+  onConfirm={handleUnmergeAllCategories}
 />

@@ -3,6 +3,7 @@ import type {
   AppSettings,
   CategoryItem,
   CategoryPref,
+  CategoryScope,
   ChannelEpgSummary,
   ChannelItem,
   ChannelTelemetry,
@@ -12,6 +13,7 @@ import type {
   EpisodeItem,
   FailoverSwitchedPayload,
   FavoriteItem,
+  GroupingSettings,
   LinkedGroupDto,
   MatchCandidateDto,
   MatchRunSummary,
@@ -23,6 +25,7 @@ import type {
   PlaybackResolution,
   PortalDiagnosticsReport,
   PortalProfile,
+  ProviderCategoryRow,
   ProviderType,
   RecordingEntry,
   SeasonEnqueueResult,
@@ -30,6 +33,8 @@ import type {
   SeasonItem,
   SmartCollection,
   SmartCollectionChannel,
+  UnifiedCategorySummary,
+  UnmergeSummary,
   VlcStatus,
   WatchProgressEntry,
 } from './types';
@@ -544,6 +549,83 @@ export const api = {
       remoteId: params.remoteId,
       triedProviderChannelIds: params.triedProviderChannelIds,
       errorMsg: params.errorMsg ?? null,
+    }),
+
+  listUnifiedCategories: (
+    providerId: string,
+    scope: CategoryScope,
+    includeHidden = false
+  ) =>
+    invoke<UnifiedCategorySummary[]>('list_unified_categories', {
+      providerId,
+      scope,
+      includeHidden,
+    }),
+
+  listProviderCategories: (providerId: string, scope: CategoryScope) =>
+    invoke<ProviderCategoryRow[]>('list_provider_categories', {
+      providerId,
+      scope,
+    }),
+
+  listUnifiedCategoryChannels: (canonicalCategoryId: number) =>
+    invoke<ChannelItem[]>('list_unified_category_channels', {
+      canonicalCategoryId,
+    }),
+
+  mergeCategories: (sourceIds: number[], targetCanonicalCategoryId: number) =>
+    invoke<number>('merge_categories', {
+      sourceIds,
+      targetCanonicalCategoryId,
+    }),
+
+  renameCanonicalCategory: (id: number, displayName: string) =>
+    invoke<void>('rename_canonical_category', { id, displayName }),
+
+  setCategoryHidden: (id: number, isCanonical: boolean, hidden: boolean) =>
+    invoke<void>('set_category_hidden', { id, isCanonical, hidden }),
+
+  createCustomCategory: (
+    providerId: string,
+    scope: CategoryScope,
+    displayName: string
+  ) =>
+    invoke<UnifiedCategorySummary>('create_custom_category', {
+      providerId,
+      scope,
+      displayName,
+    }),
+
+  assignChannelCategory: (canonicalId: string, canonicalCategoryId: number | null) =>
+    invoke<void>('assign_channel_category', {
+      canonicalId,
+      canonicalCategoryId,
+    }),
+
+  resyncAutoCategories: (providerId: string, scope: CategoryScope) =>
+    invoke<number>('resync_auto_categories', { providerId, scope }),
+
+  getGroupingSettings: () =>
+    invoke<GroupingSettings>('get_grouping_settings'),
+
+  setGroupingSettings: (params: {
+    channelMergingEnabled?: boolean | null;
+    categoryUnificationEnabled?: boolean | null;
+  }) =>
+    invoke<GroupingSettings>('set_grouping_settings', {
+      channelMergingEnabled: params.channelMergingEnabled ?? null,
+      categoryUnificationEnabled: params.categoryUnificationEnabled ?? null,
+    }),
+
+  unmergeAllChannels: (providerId?: string | null) =>
+    invoke<UnmergeSummary>('unmerge_all_channels', {
+      providerId: providerId ?? null,
+    }),
+
+  unmergeAllCategories: (providerId?: string | null, scope?: CategoryScope | null) =>
+    invoke<UnmergeSummary>('unmerge_all_categories', {
+      providerId: providerId ?? null,
+      scope: scope ?? null,
     }),
 };
 

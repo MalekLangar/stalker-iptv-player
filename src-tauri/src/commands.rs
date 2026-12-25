@@ -1,11 +1,12 @@
 use crate::catalog_db::{
-    collapse_channels_to_canonical_sync, get_canonical_channel_for_remote_sync,
-    pin_canonical_source_sync, provider_channel_id_for, ChannelTelemetry,
+    collapse_channels_to_canonical_sync, enrich_unmerged_channels_sync,
+    get_canonical_channel_for_remote_sync, pin_canonical_source_sync, provider_channel_id_for,
+    ChannelTelemetry, ProviderCategoryRow, UnifiedCategorySummary, UnmergeSummary,
 };
 use crate::channel_matcher::{
     list_linked_groups_sync, list_match_candidates_sync, merge_channels_sync,
-    resolve_match_candidate_sync, run_channel_matching, unmerge_channel_sync, LinkedGroupDto,
-    MatchCandidateDto, MatchRunSummary, MatcherConfig,
+    resolve_match_candidate_sync, run_channel_matching, unmerge_all_channels_sync,
+    unmerge_channel_sync, LinkedGroupDto, MatchCandidateDto, MatchRunSummary, MatcherConfig,
 };
 use crate::downloads::DownloadManager;
 use crate::failover_ranker::{
@@ -327,6 +328,13 @@ pub async fn connect_portal(
             let pid = hydrated_portal.id.clone();
             let pname = hydrated_portal.name.clone();
             let ptype = hydrated_portal.provider_type;
+            let (merge_enabled, cat_unify_enabled) = {
+                let s = state.store.read().await;
+                (
+                    s.settings.channel_merging_enabled,
+                    s.settings.category_unification_enabled,
+                )
+            };
             tauri::async_runtime::spawn(async move {
                 if db.upsert_provider(pid.clone(), pname, ptype, pid.clone()).await.is_ok() {
                     let cat_map: HashMap<String, String> =
@@ -341,7 +349,17 @@ pub async fn connect_portal(
                             (ch, group)
                         })
                         .collect();
-                    if db.upsert_live_channels(pid, pairs).await.is_ok() {
+                    if db
+                        .upsert_live_channels_with_options(
+                            pid,
+                            pairs,
+                            merge_enabled,
+                            cat_unify_enabled,
+                        )
+                        .await
+                        .is_ok()
+                        && merge_enabled
+                    {
                         let _ = run_channel_matching(&db, MatcherConfig::default()).await;
                     }
                 }
@@ -415,6 +433,30 @@ pub async fn cancel_catalog_requests(
     Ok(())
 }
 
+async fn sync_category_items_to_db(
+    state: &AppState,
+    provider_id: &str,
+    scope: &str,
+    categories: &[CategoryItem],
+) {
+    let enabled = state.store.read().await.settings.category_unification_enabled;
+    if !enabled {
+        return;
+    }
+    let raw_groups: Vec<String> = categories
+        .iter()
+        .filter(|c| c.id != "*" && !c.title.trim().is_empty())
+        .map(|c| c.title.clone())
+        .collect();
+    if raw_groups.is_empty() {
+        return;
+    }
+    let _ = state
+        .catalog_db
+        .sync_provider_categories(provider_id.to_string(), scope.to_string(), raw_groups)
+        .await;
+}
+
 #[tauri::command]
 pub async fn get_live_categories(
     state: State<'_, Arc<AppState>>,
@@ -453,6 +495,7 @@ pub async fn get_live_categories(
         }
     };
 
+    sync_category_items_to_db(&state, &session.portal_id, "live", &categories).await;
     state.categories_cache.write().await.live = Some(categories.clone());
     Ok(categories)
 }
@@ -494,20 +537,35 @@ fn paginate_channels(
     }
 }
 
+async fn grouping_flags(state: &AppState) -> (bool, bool) {
+    let s = state.store.read().await;
+    (
+        s.settings.channel_merging_enabled,
+        s.settings.category_unification_enabled,
+    )
+}
+
 async fn collapse_and_paginate_channels(
     state: &AppState,
     provider_id: &str,
     matching: Vec<ChannelItem>,
     page: usize,
 ) -> PagedChannelResponse {
+    let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
     let pid = provider_id.to_string();
     let fallback = matching.clone();
-    let collapsed = state
+    let processed = state
         .catalog_db
-        .with_conn(move |conn| collapse_channels_to_canonical_sync(conn, &pid, &matching))
+        .with_conn(move |conn| {
+            if merge_enabled {
+                collapse_channels_to_canonical_sync(conn, &pid, &matching)
+            } else {
+                enrich_unmerged_channels_sync(conn, &pid, &matching)
+            }
+        })
         .await
         .unwrap_or(fallback);
-    paginate_channels(collapsed, page)
+    paginate_channels(processed, page)
 }
 
 async fn sync_and_collapse_page_items(
@@ -518,6 +576,7 @@ async fn sync_and_collapse_page_items(
     if items.is_empty() {
         return items;
     }
+    let (merge_enabled, cat_unify_enabled) = grouping_flags(state).await;
     let cats_opt = state.categories_cache.read().await.live.clone();
     let cat_map: HashMap<String, String> = cats_opt
         .unwrap_or_default()
@@ -538,10 +597,19 @@ async fn sync_and_collapse_page_items(
     let pid = provider_id.to_string();
     let pid_collapse = pid.clone();
     let fallback = items.clone();
-    let _ = state.catalog_db.upsert_live_channels(pid, pairs).await;
+    let _ = state
+        .catalog_db
+        .upsert_live_channels_with_options(pid, pairs, merge_enabled, cat_unify_enabled)
+        .await;
     state
         .catalog_db
-        .with_conn(move |conn| collapse_channels_to_canonical_sync(conn, &pid_collapse, &items))
+        .with_conn(move |conn| {
+            if merge_enabled {
+                collapse_channels_to_canonical_sync(conn, &pid_collapse, &items)
+            } else {
+                enrich_unmerged_channels_sync(conn, &pid_collapse, &items)
+            }
+        })
         .await
         .unwrap_or(fallback)
 }
@@ -609,11 +677,16 @@ pub async fn get_live_channels_page(
                     (ch, group)
                 })
                 .collect();
-            let _ = db.upsert_live_channels(pid, pairs).await;
-            let db_bg = db.clone();
-            tauri::async_runtime::spawn(async move {
-                let _ = run_channel_matching(&db_bg, MatcherConfig::default()).await;
-            });
+            let (merge_enabled, cat_unify_enabled) = grouping_flags(&state).await;
+            let _ = db
+                .upsert_live_channels_with_options(pid, pairs, merge_enabled, cat_unify_enabled)
+                .await;
+            if merge_enabled {
+                let db_bg = db.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = run_channel_matching(&db_bg, MatcherConfig::default()).await;
+                });
+            }
             fetched
         };
         let matching = filter_all_channels_matching(&all, cat, &needle);
@@ -714,7 +787,16 @@ pub async fn get_live_channels_page(
                         (ch, group)
                     })
                     .collect();
-                let _ = state.catalog_db.upsert_live_channels(session.portal_id.clone(), pairs).await;
+                let (merge_enabled, cat_unify_enabled) = grouping_flags(&state).await;
+                let _ = state
+                    .catalog_db
+                    .upsert_live_channels_with_options(
+                        session.portal_id.clone(),
+                        pairs,
+                        merge_enabled,
+                        cat_unify_enabled,
+                    )
+                    .await;
                 let matching = filter_all_channels_matching(&all, cat, &needle);
                 let page_out = collapse_and_paginate_channels(&state, &session.portal_id, matching, target_page).await;
                 *state.all_live_channels.write().await = Some(all);
@@ -957,6 +1039,7 @@ pub async fn get_vod_categories(
             count: Some(0),
         }],
     };
+    sync_category_items_to_db(&state, &session.portal_id, "vod", &cats).await;
     state.categories_cache.write().await.vod = Some(cats.clone());
     Ok(cats)
 }
@@ -1154,6 +1237,7 @@ pub async fn get_series_categories(
             count: Some(0),
         }],
     };
+    sync_category_items_to_db(&state, &session.portal_id, "series", &cats).await;
     state.categories_cache.write().await.series = Some(cats.clone());
     Ok(cats)
 }
@@ -2800,15 +2884,94 @@ pub async fn pin_source(
         .await
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct GroupingSettings {
+    pub channel_merging_enabled: bool,
+    pub category_unification_enabled: bool,
+}
+
+#[tauri::command]
+pub async fn get_grouping_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<GroupingSettings, String> {
+    let store = state.store.read().await;
+    Ok(GroupingSettings {
+        channel_merging_enabled: store.settings.channel_merging_enabled,
+        category_unification_enabled: store.settings.category_unification_enabled,
+    })
+}
+
+#[tauri::command]
+pub async fn set_grouping_settings(
+    state: State<'_, Arc<AppState>>,
+    channel_merging_enabled: Option<bool>,
+    category_unification_enabled: Option<bool>,
+) -> Result<GroupingSettings, String> {
+    let mut store = state.store.write().await;
+    if let Some(v) = channel_merging_enabled {
+        store.settings.channel_merging_enabled = v;
+    }
+    if let Some(v) = category_unification_enabled {
+        store.settings.category_unification_enabled = v;
+    }
+    save_store(&state.store_path, &store)?;
+    Ok(GroupingSettings {
+        channel_merging_enabled: store.settings.channel_merging_enabled,
+        category_unification_enabled: store.settings.category_unification_enabled,
+    })
+}
+
 #[tauri::command]
 pub async fn run_channel_matcher(
     state: State<'_, Arc<AppState>>,
     allow_untagged_auto_exact: Option<bool>,
 ) -> Result<MatchRunSummary, String> {
+    let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
+    if !merge_enabled {
+        return Err(
+            "Channel merging is disabled in Settings. Enable channel merging before running the matcher."
+                .to_string(),
+        );
+    }
     let config = MatcherConfig {
         allow_untagged_auto_exact: allow_untagged_auto_exact.unwrap_or(false),
     };
     run_channel_matching(&state.catalog_db, config).await
+}
+
+#[tauri::command]
+pub async fn unmerge_all_channels(
+    state: State<'_, Arc<AppState>>,
+    provider_id: Option<String>,
+) -> Result<UnmergeSummary, String> {
+    let summary = state
+        .catalog_db
+        .with_conn(move |conn| unmerge_all_channels_sync(conn, provider_id.as_deref()))
+        .await?;
+
+    let mut store = state.store.write().await;
+    store.settings.channel_merging_enabled = false;
+    save_store(&state.store_path, &store)?;
+
+    Ok(summary)
+}
+
+#[tauri::command]
+pub async fn unmerge_all_categories(
+    state: State<'_, Arc<AppState>>,
+    provider_id: Option<String>,
+    scope: Option<String>,
+) -> Result<UnmergeSummary, String> {
+    let summary = state
+        .catalog_db
+        .unmerge_all_categories(provider_id, scope)
+        .await?;
+
+    let mut store = state.store.write().await;
+    store.settings.category_unification_enabled = false;
+    save_store(&state.store_path, &store)?;
+
+    Ok(summary)
 }
 
 #[tauri::command]
@@ -3216,6 +3379,117 @@ pub async fn failover_switch_channel(
     Ok(None)
 }
 
+#[tauri::command]
+pub async fn list_unified_categories(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    scope: String,
+    include_hidden: bool,
+) -> Result<Vec<UnifiedCategorySummary>, String> {
+    state
+        .catalog_db
+        .get_unified_categories(provider_id, scope, include_hidden)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_provider_categories(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    scope: String,
+) -> Result<Vec<ProviderCategoryRow>, String> {
+    state
+        .catalog_db
+        .get_provider_categories(provider_id, scope)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_unified_category_channels(
+    state: State<'_, Arc<AppState>>,
+    canonical_category_id: i64,
+) -> Result<Vec<ChannelItem>, String> {
+    let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
+    state
+        .catalog_db
+        .get_channels_for_canonical_category_with_mode(canonical_category_id, merge_enabled)
+        .await
+}
+
+#[tauri::command]
+pub async fn merge_categories(
+    state: State<'_, Arc<AppState>>,
+    source_ids: Vec<i64>,
+    target_canonical_category_id: i64,
+) -> Result<usize, String> {
+    state
+        .catalog_db
+        .merge_categories(source_ids, target_canonical_category_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn rename_canonical_category(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+    display_name: String,
+) -> Result<(), String> {
+    state
+        .catalog_db
+        .rename_canonical_category(id, display_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn set_category_hidden(
+    state: State<'_, Arc<AppState>>,
+    id: i64,
+    is_canonical: bool,
+    hidden: bool,
+) -> Result<(), String> {
+    state
+        .catalog_db
+        .set_category_hidden(id, is_canonical, hidden)
+        .await
+}
+
+#[tauri::command]
+pub async fn create_custom_category(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    scope: String,
+    display_name: String,
+) -> Result<UnifiedCategorySummary, String> {
+    state
+        .catalog_db
+        .create_custom_category(provider_id, scope, display_name)
+        .await
+}
+
+#[tauri::command]
+pub async fn assign_channel_category(
+    state: State<'_, Arc<AppState>>,
+    canonical_id: String,
+    canonical_category_id: Option<i64>,
+) -> Result<(), String> {
+    state
+        .catalog_db
+        .assign_channel_category(canonical_id, canonical_category_id)
+        .await
+}
+
+#[tauri::command]
+pub async fn resync_auto_categories(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    scope: String,
+) -> Result<usize, String> {
+    state
+        .catalog_db
+        .resync_auto_categories(provider_id, scope)
+        .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3323,5 +3597,65 @@ mod tests {
         assert_eq!(parsed.season_num, Some(1));
         assert_eq!(parsed.episode_num, Some(3));
         assert!(parsed.completed);
+    }
+
+    #[tokio::test]
+    async fn test_merge_categories_rejects_empty_and_scope_mismatch() {
+        let db = crate::catalog_db::CatalogDb::open_in_memory().expect("in-memory db");
+        db.upsert_provider("p1".into(), "Provider 1".into(), ProviderType::M3u, "p1".into())
+            .await
+            .expect("upsert provider");
+        db.sync_provider_categories("p1".into(), "live".into(), vec!["UK | Movies".into()])
+            .await
+            .expect("sync live category");
+        db.sync_provider_categories("p1".into(), "vod".into(), vec!["UK | Movies VOD".into()])
+            .await
+            .expect("sync vod category");
+
+        let live_cats = db
+            .get_unified_categories("p1".into(), "live".into(), true)
+            .await
+            .expect("live unified cats");
+        let vod_cats = db
+            .get_unified_categories("p1".into(), "vod".into(), true)
+            .await
+            .expect("vod unified cats");
+        let live_target_id = live_cats[0].id;
+        let vod_target_id = vod_cats[0].id;
+
+        let live_prov = db
+            .get_provider_categories("p1".into(), "live".into())
+            .await
+            .expect("live provider cats");
+        let vod_prov = db
+            .get_provider_categories("p1".into(), "vod".into())
+            .await
+            .expect("vod provider cats");
+
+        let empty_err = db
+            .merge_categories(vec![], live_target_id)
+            .await
+            .expect_err("empty source_ids must fail");
+        assert!(empty_err.to_lowercase().contains("empty"));
+
+        let mismatch_err = db
+            .merge_categories(vec![vod_prov[0].id], live_target_id)
+            .await
+            .expect_err("merging vod into live must fail");
+        assert!(mismatch_err.to_lowercase().contains("scope mismatch"));
+
+        let mismatch_err_rev = db
+            .merge_categories(vec![live_prov[0].id], vod_target_id)
+            .await
+            .expect_err("merging live into vod must fail");
+        assert!(mismatch_err_rev.to_lowercase().contains("scope mismatch"));
+
+        // Verify untouched row stayed auto_exact on its original target.
+        let vod_after = db
+            .get_provider_categories("p1".into(), "vod".into())
+            .await
+            .expect("vod provider cats after");
+        assert_eq!(vod_after[0].canonical_category_id, Some(vod_target_id));
+        assert_ne!(vod_after[0].link_origin, "manual");
     }
 }

@@ -1,3 +1,4 @@
+use crate::category_normalizer::{normalize_category, LINK_ORIGIN_AUTO_EXACT};
 use crate::channel_normalizer::normalize_channel;
 use crate::failover_ranker::{rank_candidates, FailoverCandidate};
 use crate::models::{ChannelFeedDto, ChannelItem, ProviderType};
@@ -45,6 +46,44 @@ pub struct PassiveProbeSnapshot {
     pub bitrate_bps: Option<i64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnifiedCategorySummary {
+    pub id: i64,
+    pub provider_id: String,
+    pub scope: String,
+    pub display_name: String,
+    pub normalized_key: String,
+    pub region_tag: Option<String>,
+    pub genre_key: Option<String>,
+    pub sort_order: i64,
+    pub hidden: bool,
+    pub is_custom: bool,
+    pub canonical_channel_count: usize,
+    pub raw_group_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UnmergeSummary {
+    pub affected_groups: usize,
+    pub affected_feeds: usize,
+    pub setting_enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProviderCategoryRow {
+    pub id: i64,
+    pub provider_id: String,
+    pub scope: String,
+    pub raw_group: String,
+    pub normalized_key: String,
+    pub region_tag: Option<String>,
+    pub genre_key: Option<String>,
+    pub canonical_category_id: Option<i64>,
+    pub canonical_display_name: Option<String>,
+    pub link_origin: String,
+    pub hidden: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct CatalogDb {
     path: PathBuf,
@@ -65,6 +104,8 @@ impl CatalogDb {
         init_connection(&conn, true)?;
         init_schema(&conn)?;
         migrate_phase2_schema(&conn)?;
+        migrate_channel_provider_scope_schema(&conn)?;
+        migrate_category_unifier_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         Ok(Self {
             path,
@@ -79,6 +120,8 @@ impl CatalogDb {
         init_connection(&conn, false)?;
         init_schema(&conn)?;
         migrate_phase2_schema(&conn)?;
+        migrate_channel_provider_scope_schema(&conn)?;
+        migrate_category_unifier_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
@@ -123,8 +166,27 @@ impl CatalogDb {
         provider_id: String,
         channels: Vec<(ChannelItem, String)>,
     ) -> Result<usize, String> {
-        self.with_conn(move |conn| upsert_live_channels_sync(conn, &provider_id, &channels))
+        self.upsert_live_channels_with_options(provider_id, channels, true, true)
             .await
+    }
+
+    pub async fn upsert_live_channels_with_options(
+        &self,
+        provider_id: String,
+        channels: Vec<(ChannelItem, String)>,
+        auto_merge_channels: bool,
+        auto_unify_categories: bool,
+    ) -> Result<usize, String> {
+        self.with_conn(move |conn| {
+            upsert_live_channels_with_options_sync(
+                conn,
+                &provider_id,
+                &channels,
+                auto_merge_channels,
+                auto_unify_categories,
+            )
+        })
+        .await
     }
 
     pub async fn record_mpv_passive_telemetry(
@@ -142,6 +204,140 @@ impl CatalogDb {
     ) -> Result<Vec<ChannelTelemetry>, String> {
         self.with_conn(move |conn| get_channel_telemetry_sync(conn, &provider_id, &remote_ids))
             .await
+    }
+
+    pub async fn sync_provider_categories(
+        &self,
+        provider_id: String,
+        scope: String,
+        raw_groups: Vec<String>,
+    ) -> Result<usize, String> {
+        self.with_conn(move |conn| {
+            sync_provider_categories_sync(conn, &provider_id, &scope, &raw_groups)
+        })
+        .await
+    }
+
+    pub async fn backfill_categories_from_provider_channels(&self) -> Result<usize, String> {
+        self.with_conn(backfill_categories_from_provider_channels_sync)
+            .await
+    }
+
+    pub async fn get_unified_categories(
+        &self,
+        provider_id: String,
+        scope: String,
+        include_hidden: bool,
+    ) -> Result<Vec<UnifiedCategorySummary>, String> {
+        self.with_conn(move |conn| {
+            get_unified_categories_sync(conn, &provider_id, &scope, include_hidden)
+        })
+        .await
+    }
+
+    pub async fn get_provider_categories(
+        &self,
+        provider_id: String,
+        scope: String,
+    ) -> Result<Vec<ProviderCategoryRow>, String> {
+        self.with_conn(move |conn| get_provider_categories_sync(conn, &provider_id, &scope))
+            .await
+    }
+
+    pub async fn get_channels_for_canonical_category(
+        &self,
+        canonical_category_id: i64,
+    ) -> Result<Vec<ChannelItem>, String> {
+        self.get_channels_for_canonical_category_with_mode(canonical_category_id, true)
+            .await
+    }
+
+    pub async fn get_channels_for_canonical_category_with_mode(
+        &self,
+        canonical_category_id: i64,
+        channel_merging_enabled: bool,
+    ) -> Result<Vec<ChannelItem>, String> {
+        self.with_conn(move |conn| {
+            get_channels_for_canonical_category_with_mode_sync(
+                conn,
+                canonical_category_id,
+                channel_merging_enabled,
+            )
+        })
+        .await
+    }
+
+    pub async fn merge_categories(
+        &self,
+        source_ids: Vec<i64>,
+        target_canonical_category_id: i64,
+    ) -> Result<usize, String> {
+        self.with_conn(move |conn| {
+            merge_categories_sync(conn, &source_ids, target_canonical_category_id)
+        })
+        .await
+    }
+
+    pub async fn rename_canonical_category(
+        &self,
+        id: i64,
+        display_name: String,
+    ) -> Result<(), String> {
+        self.with_conn(move |conn| rename_canonical_category_sync(conn, id, &display_name))
+            .await
+    }
+
+    pub async fn set_category_hidden(
+        &self,
+        id: i64,
+        is_canonical: bool,
+        hidden: bool,
+    ) -> Result<(), String> {
+        self.with_conn(move |conn| set_category_hidden_sync(conn, id, is_canonical, hidden))
+            .await
+    }
+
+    pub async fn create_custom_category(
+        &self,
+        provider_id: String,
+        scope: String,
+        display_name: String,
+    ) -> Result<UnifiedCategorySummary, String> {
+        self.with_conn(move |conn| {
+            create_custom_category_sync(conn, &provider_id, &scope, &display_name)
+        })
+        .await
+    }
+
+    pub async fn assign_channel_category(
+        &self,
+        canonical_id: String,
+        canonical_category_id: Option<i64>,
+    ) -> Result<(), String> {
+        self.with_conn(move |conn| {
+            assign_channel_category_sync(conn, &canonical_id, canonical_category_id)
+        })
+        .await
+    }
+
+    pub async fn resync_auto_categories(
+        &self,
+        provider_id: String,
+        scope: String,
+    ) -> Result<usize, String> {
+        self.with_conn(move |conn| resync_auto_categories_sync(conn, &provider_id, &scope))
+            .await
+    }
+
+    pub async fn unmerge_all_categories(
+        &self,
+        provider_id: Option<String>,
+        scope: Option<String>,
+    ) -> Result<UnmergeSummary, String> {
+        self.with_conn(move |conn| {
+            unmerge_all_categories_sync(conn, provider_id.as_deref(), scope.as_deref())
+        })
+        .await
     }
 }
 
@@ -253,6 +449,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
 
         CREATE TABLE IF NOT EXISTS canonical_channels (
             id TEXT PRIMARY KEY,
+            provider_id TEXT NOT NULL,
             display_name TEXT NOT NULL,
             normalized_name TEXT NOT NULL,
             group_name TEXT,
@@ -260,6 +457,7 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
             pinned_source_id TEXT NULL,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
+            FOREIGN KEY (provider_id) REFERENCES providers(id) ON DELETE CASCADE,
             FOREIGN KEY (pinned_source_id) REFERENCES provider_channels(id) ON DELETE SET NULL
         );
 
@@ -342,17 +540,96 @@ fn init_schema(conn: &Connection) -> Result<(), String> {
     .map_err(|e| format!("Failed to initialize catalog DB schema: {e}"))
 }
 
-fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+fn table_column_info(conn: &Connection, table: &str) -> Result<Vec<(String, bool)>, String> {
     let mut stmt = conn
         .prepare(&format!("PRAGMA table_info({table})"))
         .map_err(|e| format!("Failed to inspect table '{table}': {e}"))?;
-    let existing: Vec<String> = stmt
-        .query_map([], |row| row.get(1))
+    let cols = stmt
+        .query_map([], |row| {
+            let name: String = row.get(1)?;
+            let notnull: i64 = row.get(3)?;
+            Ok((name, notnull != 0))
+        })
         .map_err(|e| format!("Failed to read columns for '{table}': {e}"))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| format!("Failed to map column names for '{table}': {e}"))?;
+    Ok(cols)
+}
 
-    if !existing.iter().any(|c| c.eq_ignore_ascii_case(column)) {
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> Result<bool, String> {
+    Ok(table_column_info(conn, table)?
+        .iter()
+        .any(|(c, _)| c.eq_ignore_ascii_case(column)))
+}
+
+fn has_exact_unique_index(
+    conn: &Connection,
+    table: &str,
+    expected_cols: &[&str],
+) -> Result<bool, String> {
+    let mut idx_stmt = conn
+        .prepare(&format!("PRAGMA index_list({table})"))
+        .map_err(|e| format!("Failed to inspect indexes for '{table}': {e}"))?;
+    let indexes: Vec<(String, i64)> = idx_stmt
+        .query_map([], |r| Ok((r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))
+        .map_err(|e| format!("Failed to read index_list for '{table}': {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to map index_list for '{table}': {e}"))?;
+
+    for (idx_name, is_unique) in indexes {
+        if is_unique == 0 {
+            continue;
+        }
+        let mut info_stmt = conn
+            .prepare(&format!("PRAGMA index_info(\"{}\")", idx_name.replace('"', "\"\"")))
+            .map_err(|e| format!("Failed to inspect index '{idx_name}': {e}"))?;
+        let mut cols: Vec<(i64, String)> = info_stmt
+            .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(2)?)))
+            .map_err(|e| format!("Failed to read index_info for '{idx_name}': {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to map index_info for '{idx_name}': {e}"))?;
+        cols.sort_by_key(|(seq, _)| *seq);
+        let col_names: Vec<String> = cols.into_iter().map(|(_, n)| n.to_lowercase()).collect();
+        if col_names.len() == expected_cols.len()
+            && col_names
+                .iter()
+                .zip(expected_cols.iter())
+                .all(|(a, b)| a == &b.to_lowercase())
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn verify_foreign_keys(conn: &Connection) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare("PRAGMA foreign_key_check")
+        .map_err(|e| format!("Failed to run PRAGMA foreign_key_check: {e}"))?;
+    let violations: Vec<String> = stmt
+        .query_map([], |r| {
+            let table: String = r.get(0)?;
+            let rowid: i64 = r.get(1)?;
+            let parent: String = r.get(2)?;
+            let fkid: i64 = r.get(3)?;
+            Ok(format!("{table}(rowid={rowid}) -> {parent} (fkid={fkid})"))
+        })
+        .map_err(|e| format!("Failed to read foreign_key_check rows: {e}"))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("Failed to map foreign_key_check rows: {e}"))?;
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "SQLite foreign_key_check failed with {} violation(s): {}",
+            violations.len(),
+            violations.join("; ")
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<(), String> {
+    if !table_has_column(conn, table, column)? {
         conn.execute(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
             [],
@@ -440,14 +717,20 @@ pub fn migrate_phase2_schema(conn: &Connection) -> Result<(), String> {
     ensure_column(conn, "probe_telemetry", "latency_ms", "INTEGER NULL")?;
 
     conn.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_canonical_channels_bucket
-            ON canonical_channels(digits_sig, timeshift, lang_family);
-         CREATE INDEX IF NOT EXISTS idx_provider_channels_bucket
-            ON provider_channels(digits_sig, timeshift, lang_family);
-         CREATE INDEX IF NOT EXISTS idx_provider_channels_normalized_name
+        "CREATE INDEX IF NOT EXISTS idx_provider_channels_normalized_name
             ON provider_channels(normalized_name);",
     )
-    .map_err(|e| format!("Failed to create Phase 2 bucket indexes: {e}"))?;
+    .map_err(|e| format!("Failed to create Phase 2 normalized_name index: {e}"))?;
+
+    if table_has_column(conn, "canonical_channels", "provider_id")? {
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_canonical_channels_bucket
+                ON canonical_channels(provider_id, digits_sig, timeshift, lang_family);
+             CREATE INDEX IF NOT EXISTS idx_provider_channels_bucket
+                ON provider_channels(provider_id, digits_sig, timeshift, lang_family);",
+        )
+        .map_err(|e| format!("Failed to create Phase 2 bucket indexes: {e}"))?;
+    }
 
     // Backfill any pre-Phase-2 provider_channels rows that have empty normalized_name.
     let pending_pcs: Vec<(String, String, String)> = {
@@ -533,6 +816,1869 @@ pub fn migrate_phase2_schema(conn: &Connection) -> Result<(), String> {
     Ok(())
 }
 
+/// Idempotent migration enforcing single-provider scoping on `canonical_channels`:
+/// - Rebuilds `canonical_channels` if `provider_id` is missing or nullable so it is
+///   `TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE`.
+/// - Splits any existing `canonical_channels` row that mixes `provider_channels` from multiple
+///   providers into separate per-provider rows while keeping every `provider_channels` row and
+///   its `probe_telemetry` completely intact.
+/// - Preserves `pinned_source_id` only when the pinned feed belongs to that same `provider_id`.
+/// - Deletes cross-provider rows from `match_candidates`.
+/// - Updates composite bucket indexes to lead with `provider_id`.
+pub fn migrate_channel_provider_scope_schema(conn: &Connection) -> Result<(), String> {
+    let cols = table_column_info(conn, "canonical_channels")?;
+    let provider_col = cols
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("provider_id"));
+    let needs_rebuild = match provider_col {
+        None => true,
+        Some((_, notnull)) => !*notnull,
+    };
+    let has_override_col = cols
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case("override_category_id"));
+
+    if needs_rebuild {
+        conn.execute_batch("PRAGMA foreign_keys = OFF;")
+            .map_err(|e| format!("Failed to disable foreign_keys for canonical_channels rebuild: {e}"))?;
+        let rebuild_res = (|| -> Result<(), String> {
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| format!("Failed to begin canonical_channels rebuild tx: {e}"))?;
+
+            let override_def = if has_override_col {
+                ",\n    override_category_id INTEGER REFERENCES canonical_categories(id) ON DELETE SET NULL"
+            } else {
+                ""
+            };
+            let create_sql = format!(
+                "CREATE TABLE canonical_channels_new (
+                    id TEXT PRIMARY KEY,
+                    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                    display_name TEXT NOT NULL,
+                    normalized_name TEXT NOT NULL,
+                    group_name TEXT,
+                    logo_url TEXT,
+                    pinned_source_id TEXT NULL REFERENCES provider_channels(id) ON DELETE SET NULL,
+                    digits_sig TEXT NOT NULL DEFAULT '',
+                    timeshift INTEGER NOT NULL DEFAULT 0,
+                    lang_family TEXT NOT NULL DEFAULT '',
+                    region_tag TEXT NULL,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL{override_def}
+                );"
+            );
+            conn.execute_batch(&create_sql)
+                .map_err(|e| format!("Failed to create canonical_channels_new: {e}"))?;
+
+            let select_override = if has_override_col {
+                ", override_category_id"
+            } else {
+                ", NULL"
+            };
+            let select_existing_pid = if provider_col.is_some() {
+                ", provider_id"
+            } else {
+                ", NULL"
+            };
+            let existing_rows: Vec<(
+                String,
+                Option<String>,
+                String,
+                String,
+                Option<String>,
+                Option<String>,
+                Option<String>,
+                String,
+                i32,
+                String,
+                Option<String>,
+                i64,
+                i64,
+                Option<i64>,
+            )> = {
+                let sql = format!(
+                    "SELECT id{select_existing_pid}, display_name, normalized_name, group_name,
+                            logo_url, pinned_source_id, digits_sig, timeshift, lang_family,
+                            region_tag, created_at, updated_at{select_override}
+                     FROM canonical_channels
+                     ORDER BY created_at ASC, id ASC"
+                );
+                let mut stmt = conn
+                    .prepare(&sql)
+                    .map_err(|e| format!("Failed to read existing canonical_channels: {e}"))?;
+                let mapped = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
+                            r.get(12)?,
+                            r.get(13)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Failed to query existing canonical_channels: {e}"))?;
+                mapped
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to map existing canonical_channels: {e}"))?
+            };
+
+            let valid_providers: HashSet<String> = {
+                let mut stmt = conn
+                    .prepare("SELECT id FROM providers")
+                    .map_err(|e| format!("Failed to query providers during migration: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| r.get::<_, String>(0))
+                    .map_err(|e| format!("Failed to map providers during migration: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to collect providers during migration: {e}"))?;
+                rows.into_iter().collect()
+            };
+
+            // Group provider_channels by canonical_channel_id -> ordered distinct provider_ids.
+            let mut pc_providers_by_canon: HashMap<String, Vec<String>> = HashMap::new();
+            let mut pc_provider_by_id: HashMap<String, String> = HashMap::new();
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT id, canonical_channel_id, provider_id
+                         FROM provider_channels
+                         ORDER BY provider_id ASC, id ASC",
+                    )
+                    .map_err(|e| format!("Failed to query provider_channels during migration: {e}"))?;
+                let rows = stmt
+                    .query_map([], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .map_err(|e| format!("Failed to map provider_channels during migration: {e}"))?;
+                for item in rows {
+                    let (pc_id, canon_id, pid) = item
+                        .map_err(|e| format!("Failed to read provider_channel during migration: {e}"))?;
+                    pc_provider_by_id.insert(pc_id, pid.clone());
+                    let entry = pc_providers_by_canon.entry(canon_id).or_default();
+                    if !entry.iter().any(|p| p == &pid) {
+                        entry.push(pid);
+                    }
+                }
+            }
+
+            let mut used_canon_ids: HashSet<String> = existing_rows
+                .iter()
+                .map(|r| r.0.clone())
+                .collect();
+
+            let insert_sql = if has_override_col {
+                "INSERT INTO canonical_channels_new
+                    (id, provider_id, display_name, normalized_name, group_name, logo_url,
+                     pinned_source_id, digits_sig, timeshift, lang_family, region_tag,
+                     created_at, updated_at, override_category_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)"
+            } else {
+                "INSERT INTO canonical_channels_new
+                    (id, provider_id, display_name, normalized_name, group_name, logo_url,
+                     pinned_source_id, digits_sig, timeshift, lang_family, region_tag,
+                     created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)"
+            };
+            let mut insert_stmt = conn
+                .prepare(insert_sql)
+                .map_err(|e| format!("Failed to prepare canonical_channels_new insert: {e}"))?;
+            let mut reparent_stmt = conn
+                .prepare(
+                    "UPDATE provider_channels
+                     SET canonical_channel_id = ?1
+                     WHERE canonical_channel_id = ?2 AND provider_id = ?3",
+                )
+                .map_err(|e| format!("Failed to prepare provider_channels reparent update: {e}"))?;
+
+            for (
+                id,
+                existing_pid,
+                display_name,
+                normalized_name,
+                group_name,
+                logo_url,
+                pinned_source_id,
+                digits_sig,
+                timeshift,
+                lang_family,
+                region_tag,
+                created_at,
+                updated_at,
+                override_cat_id,
+            ) in existing_rows
+            {
+                let providers = match pc_providers_by_canon.get(&id) {
+                    Some(list) if !list.is_empty() => list.clone(),
+                    _ => match existing_pid.filter(|p| valid_providers.contains(p)) {
+                        Some(p) => vec![p],
+                        None => {
+                            // Orphaned canonical_channels row with no attached provider_channels and no valid provider_id.
+                            continue;
+                        }
+                    },
+                };
+
+                for (idx, pid) in providers.iter().enumerate() {
+                    let target_id = if idx == 0 {
+                        id.clone()
+                    } else {
+                        let base = format!("canon::split::{id}::{pid}");
+                        let mut candidate = base.clone();
+                        let mut suffix = 1usize;
+                        while used_canon_ids.contains(&candidate) {
+                            candidate = format!("{base}::{suffix}");
+                            suffix += 1;
+                        }
+                        used_canon_ids.insert(candidate.clone());
+                        reparent_stmt
+                            .execute(params![candidate, id, pid])
+                            .map_err(|e| format!("Failed to reparent split provider_channels: {e}"))?;
+                        candidate
+                    };
+
+                    let valid_pin: Option<String> = pinned_source_id.as_ref().and_then(|pin| {
+                        match pc_provider_by_id.get(pin) {
+                            Some(pin_pid) if pin_pid == pid => Some(pin.clone()),
+                            _ => None,
+                        }
+                    });
+
+                    if has_override_col {
+                        insert_stmt
+                            .execute(params![
+                                target_id,
+                                pid,
+                                display_name,
+                                normalized_name,
+                                group_name,
+                                logo_url,
+                                valid_pin,
+                                digits_sig,
+                                timeshift,
+                                lang_family,
+                                region_tag,
+                                created_at,
+                                updated_at,
+                                override_cat_id
+                            ])
+                            .map_err(|e| format!("Failed to insert migrated canonical_channel: {e}"))?;
+                    } else {
+                        insert_stmt
+                            .execute(params![
+                                target_id,
+                                pid,
+                                display_name,
+                                normalized_name,
+                                group_name,
+                                logo_url,
+                                valid_pin,
+                                digits_sig,
+                                timeshift,
+                                lang_family,
+                                region_tag,
+                                created_at,
+                                updated_at
+                            ])
+                            .map_err(|e| format!("Failed to insert migrated canonical_channel: {e}"))?;
+                    }
+                }
+            }
+
+            drop(insert_stmt);
+            drop(reparent_stmt);
+
+            // Clean up any match_candidates referencing dropped orphan canonical rows.
+            conn.execute(
+                "DELETE FROM match_candidates
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM canonical_channels_new cc
+                     WHERE cc.id = match_candidates.canonical_channel_id
+                 )",
+                [],
+            )
+            .map_err(|e| format!("Failed to prune orphan match_candidates: {e}"))?;
+
+            conn.execute_batch(
+                "DROP TABLE canonical_channels;
+                 ALTER TABLE canonical_channels_new RENAME TO canonical_channels;
+                 CREATE INDEX IF NOT EXISTS idx_canonical_channels_pinned_source_id
+                     ON canonical_channels(pinned_source_id);
+                 CREATE INDEX IF NOT EXISTS idx_canonical_channels_normalized_name
+                     ON canonical_channels(normalized_name);
+                 CREATE INDEX IF NOT EXISTS idx_canonical_channels_provider_id
+                     ON canonical_channels(provider_id);",
+            )
+            .map_err(|e| format!("Failed to swap canonical_channels_new: {e}"))?;
+
+            if has_override_col {
+                conn.execute_batch(
+                    "CREATE INDEX IF NOT EXISTS idx_canonical_channels_override_category_id
+                         ON canonical_channels(override_category_id);",
+                )
+                .map_err(|e| format!("Failed to recreate override_category_id index: {e}"))?;
+            }
+
+            Ok(())
+        })();
+
+        let finalize_res = if rebuild_res.is_ok() {
+            conn.execute_batch("COMMIT;")
+                .map_err(|e| format!("Failed to commit canonical_channels rebuild tx: {e}"))
+        } else {
+            let _ = conn.execute_batch("ROLLBACK;");
+            rebuild_res
+        };
+        let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+        finalize_res?;
+    } else {
+        // Idempotent split pass in case any mixed-provider canonical row was inserted manually.
+        let mixed_ids: Vec<(String, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT DISTINCT cc.id, cc.provider_id
+                     FROM canonical_channels cc
+                     INNER JOIN provider_channels pc ON pc.canonical_channel_id = cc.id
+                     WHERE pc.provider_id != cc.provider_id",
+                )
+                .map_err(|e| format!("Failed to detect mixed canonical_channels: {e}"))?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                .map_err(|e| format!("Failed to query mixed canonical_channels: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to collect mixed canonical_channels: {e}"))?;
+            rows
+        };
+        if !mixed_ids.is_empty() {
+            conn.execute_batch("BEGIN IMMEDIATE;")
+                .map_err(|e| format!("Failed to begin mixed canonical split tx: {e}"))?;
+            let split_res = (|| -> Result<(), String> {
+                let now = Utc::now().timestamp();
+                for (canon_id, owner_pid) in mixed_ids {
+                    let other_pids: Vec<String> = {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT DISTINCT provider_id
+                                 FROM provider_channels
+                                 WHERE canonical_channel_id = ?1 AND provider_id != ?2
+                                 ORDER BY provider_id ASC",
+                            )
+                            .map_err(|e| format!("Failed to list foreign provider_ids: {e}"))?;
+                        let rows = stmt
+                            .query_map(params![canon_id, owner_pid], |r| r.get::<_, String>(0))
+                            .map_err(|e| format!("Failed to query foreign provider_ids: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("Failed to collect foreign provider_ids: {e}"))?;
+                        rows
+                    };
+                    for foreign_pid in other_pids {
+                        let new_canon_id = format!("canon::split::{canon_id}::{foreign_pid}::{}", uuid::Uuid::new_v4());
+                        let old_pin: Option<String> = conn
+                            .query_row(
+                                "SELECT pinned_source_id FROM canonical_channels WHERE id = ?1",
+                                params![canon_id],
+                                |r| r.get(0),
+                            )
+                            .optional()
+                            .map_err(|e| format!("Failed to read pin during split: {e}"))?
+                            .flatten();
+                        let pin_belongs_to_foreign = match old_pin.as_deref() {
+                            Some(pin_id) => conn
+                                .query_row(
+                                    "SELECT provider_id FROM provider_channels WHERE id = ?1",
+                                    params![pin_id],
+                                    |r| r.get::<_, String>(0),
+                                )
+                                .optional()
+                                .map_err(|e| format!("Failed to check pin provider during split: {e}"))?
+                                .as_deref()
+                                == Some(foreign_pid.as_str()),
+                            None => false,
+                        };
+                        let new_pin = if pin_belongs_to_foreign {
+                            old_pin.as_deref()
+                        } else {
+                            None
+                        };
+                        if has_override_col {
+                            conn.execute(
+                                "INSERT INTO canonical_channels
+                                    (id, provider_id, display_name, normalized_name, group_name, logo_url,
+                                     pinned_source_id, digits_sig, timeshift, lang_family, region_tag,
+                                     created_at, updated_at, override_category_id)
+                                 SELECT ?1, ?2, display_name, normalized_name, group_name, logo_url,
+                                        ?3, digits_sig, timeshift, lang_family, region_tag,
+                                        created_at, ?4, override_category_id
+                                 FROM canonical_channels WHERE id = ?5",
+                                params![new_canon_id, foreign_pid, new_pin, now, canon_id],
+                            )
+                            .map_err(|e| format!("Failed to create split canonical_channel: {e}"))?;
+                        } else {
+                            conn.execute(
+                                "INSERT INTO canonical_channels
+                                    (id, provider_id, display_name, normalized_name, group_name, logo_url,
+                                     pinned_source_id, digits_sig, timeshift, lang_family, region_tag,
+                                     created_at, updated_at)
+                                 SELECT ?1, ?2, display_name, normalized_name, group_name, logo_url,
+                                        ?3, digits_sig, timeshift, lang_family, region_tag,
+                                        created_at, ?4
+                                 FROM canonical_channels WHERE id = ?5",
+                                params![new_canon_id, foreign_pid, new_pin, now, canon_id],
+                            )
+                            .map_err(|e| format!("Failed to create split canonical_channel: {e}"))?;
+                        }
+                        if pin_belongs_to_foreign {
+                            conn.execute(
+                                "UPDATE canonical_channels SET pinned_source_id = NULL WHERE id = ?1",
+                                params![canon_id],
+                            )
+                            .map_err(|e| format!("Failed to clear foreign pin on original canonical: {e}"))?;
+                        }
+                        conn.execute(
+                            "UPDATE provider_channels
+                             SET canonical_channel_id = ?1, updated_at = ?2
+                             WHERE canonical_channel_id = ?3 AND provider_id = ?4",
+                            params![new_canon_id, now, canon_id, foreign_pid],
+                        )
+                        .map_err(|e| format!("Failed to reparent split provider_channels: {e}"))?;
+                    }
+                }
+                Ok(())
+            })();
+            if split_res.is_ok() {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| format!("Failed to commit mixed canonical split tx: {e}"))?;
+            } else {
+                let _ = conn.execute_batch("ROLLBACK;");
+                return split_res;
+            }
+        }
+    }
+
+    // Always clear any cross-provider pins and delete any cross-provider match_candidates.
+    conn.execute(
+        "UPDATE canonical_channels
+         SET pinned_source_id = NULL
+         WHERE pinned_source_id IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM provider_channels pc
+               WHERE pc.id = canonical_channels.pinned_source_id
+                 AND pc.provider_id = canonical_channels.provider_id
+           )",
+        [],
+    )
+    .map_err(|e| format!("Failed to clear mismatched pinned_source_id values: {e}"))?;
+
+    conn.execute(
+        "DELETE FROM match_candidates
+         WHERE EXISTS (
+             SELECT 1
+             FROM provider_channels pc
+             INNER JOIN canonical_channels cc ON cc.id = match_candidates.canonical_channel_id
+             WHERE pc.id = match_candidates.provider_channel_id
+               AND pc.provider_id != cc.provider_id
+         )",
+        [],
+    )
+    .map_err(|e| format!("Failed to delete cross-provider match_candidates: {e}"))?;
+
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_canonical_channels_bucket;
+         DROP INDEX IF EXISTS idx_provider_channels_bucket;
+         CREATE INDEX IF NOT EXISTS idx_canonical_channels_bucket
+             ON canonical_channels(provider_id, digits_sig, timeshift, lang_family);
+         CREATE INDEX IF NOT EXISTS idx_provider_channels_bucket
+             ON provider_channels(provider_id, digits_sig, timeshift, lang_family);
+         CREATE INDEX IF NOT EXISTS idx_canonical_channels_provider_id
+             ON canonical_channels(provider_id);",
+    )
+    .map_err(|e| format!("Failed to update single-provider bucket indexes: {e}"))?;
+
+    verify_foreign_keys(conn)?;
+    Ok(())
+}
+
+/// Idempotent Category Unifier schema migration ensuring `canonical_categories` is strictly
+/// scoped by `provider_id` (`UNIQUE (provider_id, scope, normalized_key)`), rebuilding older
+/// schemas safely inside a transaction and re-bucketing any previously cross-provider groups.
+pub fn migrate_category_unifier_schema(conn: &Connection) -> Result<(), String> {
+    let table_exists: bool = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'canonical_categories'",
+            [],
+            |_| Ok(true),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to check canonical_categories existence: {e}"))?
+        .unwrap_or(false);
+
+    if !table_exists {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS canonical_categories (
+                id INTEGER PRIMARY KEY,
+                provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL DEFAULT 'live' CHECK (scope IN ('live', 'vod', 'series')),
+                display_name TEXT NOT NULL,
+                normalized_key TEXT NOT NULL,
+                region_tag TEXT,
+                genre_key TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+                is_custom INTEGER NOT NULL DEFAULT 0 CHECK (is_custom IN (0, 1)),
+                UNIQUE (provider_id, scope, normalized_key)
+            );",
+        )
+        .map_err(|e| format!("Failed to create canonical_categories table: {e}"))?;
+    } else {
+        let has_pid = table_has_column(conn, "canonical_categories", "provider_id")?;
+        let has_new_unique = has_exact_unique_index(
+            conn,
+            "canonical_categories",
+            &["provider_id", "scope", "normalized_key"],
+        )?;
+
+        if !has_pid || !has_new_unique {
+            let has_override_col =
+                table_has_column(conn, "canonical_channels", "override_category_id")?;
+            let has_pcat_table: bool = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_categories'",
+                    [],
+                    |_| Ok(true),
+                )
+                .optional()
+                .map_err(|e| format!("Failed to check provider_categories existence: {e}"))?
+                .unwrap_or(false);
+
+            conn.execute_batch("PRAGMA foreign_keys = OFF;").map_err(|e| {
+                format!("Failed to disable foreign_keys for canonical_categories rebuild: {e}")
+            })?;
+
+            let rebuild_res = (|| -> Result<(), String> {
+                conn.execute_batch("BEGIN IMMEDIATE;")
+                    .map_err(|e| format!("Failed to begin canonical_categories rebuild tx: {e}"))?;
+
+                conn.execute_batch(
+                    "CREATE TABLE canonical_categories_new (
+                        id INTEGER PRIMARY KEY,
+                        provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                        scope TEXT NOT NULL DEFAULT 'live' CHECK (scope IN ('live', 'vod', 'series')),
+                        display_name TEXT NOT NULL,
+                        normalized_key TEXT NOT NULL,
+                        region_tag TEXT,
+                        genre_key TEXT,
+                        sort_order INTEGER NOT NULL DEFAULT 100,
+                        hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+                        is_custom INTEGER NOT NULL DEFAULT 0 CHECK (is_custom IN (0, 1)),
+                        UNIQUE (provider_id, scope, normalized_key)
+                    );",
+                )
+                .map_err(|e| format!("Failed to create canonical_categories_new: {e}"))?;
+
+                let select_pid = if has_pid { "provider_id" } else { "NULL" };
+                let old_cats: Vec<(
+                    i64,
+                    Option<String>,
+                    String,
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                    i64,
+                    i64,
+                    i64,
+                )> = {
+                    let sql = format!(
+                        "SELECT id, {select_pid}, scope, display_name, normalized_key,
+                                region_tag, genre_key, sort_order, hidden, is_custom
+                         FROM canonical_categories
+                         ORDER BY id ASC"
+                    );
+                    let mut stmt = conn
+                        .prepare(&sql)
+                        .map_err(|e| format!("Failed to read existing canonical_categories: {e}"))?;
+                    let rows = stmt
+                        .query_map([], |r| {
+                            Ok((
+                                r.get(0)?,
+                                r.get(1)?,
+                                r.get(2)?,
+                                r.get(3)?,
+                                r.get(4)?,
+                                r.get(5)?,
+                                r.get(6)?,
+                                r.get(7)?,
+                                r.get(8)?,
+                                r.get(9)?,
+                            ))
+                        })
+                        .map_err(|e| format!("Failed to query existing canonical_categories: {e}"))?
+                        .collect::<Result<Vec<_>, _>>()
+                        .map_err(|e| format!("Failed to map existing canonical_categories: {e}"))?;
+                    rows
+                };
+
+                let mut next_id = old_cats.iter().map(|c| c.0).max().unwrap_or(0) + 1;
+
+                let first_provider: Option<String> = conn
+                    .query_row("SELECT id FROM providers ORDER BY created_at ASC, id ASC LIMIT 1", [], |r| {
+                        r.get(0)
+                    })
+                    .optional()
+                    .map_err(|e| format!("Failed to read fallback provider: {e}"))?;
+
+                let mut pcat_providers_by_cat: HashMap<i64, Vec<String>> = HashMap::new();
+                if has_pcat_table {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT DISTINCT canonical_category_id, provider_id
+                             FROM provider_categories
+                             WHERE canonical_category_id IS NOT NULL
+                             ORDER BY canonical_category_id ASC, provider_id ASC",
+                        )
+                        .map_err(|e| format!("Failed to query provider_categories during rebuild: {e}"))?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| format!("Failed to map provider_categories during rebuild: {e}"))?;
+                    for item in rows {
+                        let (cid, pid) = item
+                            .map_err(|e| format!("Failed to read provider_category during rebuild: {e}"))?;
+                        pcat_providers_by_cat.entry(cid).or_default().push(pid);
+                    }
+                }
+
+                let mut override_providers_by_cat: HashMap<i64, Vec<String>> = HashMap::new();
+                if has_override_col {
+                    let mut stmt = conn
+                        .prepare(
+                            "SELECT DISTINCT override_category_id, provider_id
+                             FROM canonical_channels
+                             WHERE override_category_id IS NOT NULL
+                             ORDER BY override_category_id ASC, provider_id ASC",
+                        )
+                        .map_err(|e| format!("Failed to query channel overrides during rebuild: {e}"))?;
+                    let rows = stmt
+                        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                        .map_err(|e| format!("Failed to map channel overrides during rebuild: {e}"))?;
+                    for item in rows {
+                        let (cid, pid) = item
+                            .map_err(|e| format!("Failed to read channel override during rebuild: {e}"))?;
+                        override_providers_by_cat.entry(cid).or_default().push(pid);
+                    }
+                }
+
+                let mut id_map: HashMap<(i64, String), i64> = HashMap::new();
+                let mut key_to_new_id: HashMap<(String, String, String), i64> = HashMap::new();
+                let mut insert_cat = conn
+                    .prepare(
+                        "INSERT INTO canonical_categories_new
+                            (id, provider_id, scope, display_name, normalized_key,
+                             region_tag, genre_key, sort_order, hidden, is_custom)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    )
+                    .map_err(|e| format!("Failed to prepare canonical_categories_new insert: {e}"))?;
+
+                for (
+                    old_id,
+                    existing_pid,
+                    scope,
+                    display_name,
+                    normalized_key,
+                    region_tag,
+                    genre_key,
+                    sort_order,
+                    hidden,
+                    is_custom,
+                ) in old_cats
+                {
+                    let mut pids: Vec<String> = Vec::new();
+                    if let Some(list) = pcat_providers_by_cat.get(&old_id) {
+                        for p in list {
+                            if !pids.contains(p) {
+                                pids.push(p.clone());
+                            }
+                        }
+                    }
+                    if let Some(list) = override_providers_by_cat.get(&old_id) {
+                        for p in list {
+                            if !pids.contains(p) {
+                                pids.push(p.clone());
+                            }
+                        }
+                    }
+                    if pids.is_empty() {
+                        if let Some(p) = existing_pid.or_else(|| first_provider.clone()) {
+                            pids.push(p);
+                        } else {
+                            continue;
+                        }
+                    }
+                    pids.sort();
+
+                    for (idx, pid) in pids.iter().enumerate() {
+                        let key = (pid.clone(), scope.clone(), normalized_key.clone());
+                        if let Some(&existing_new_id) = key_to_new_id.get(&key) {
+                            id_map.insert((old_id, pid.clone()), existing_new_id);
+                            continue;
+                        }
+                        let new_id = if idx == 0 {
+                            old_id
+                        } else {
+                            let allocated = next_id;
+                            next_id += 1;
+                            allocated
+                        };
+                        insert_cat
+                            .execute(params![
+                                new_id,
+                                pid,
+                                scope,
+                                display_name,
+                                normalized_key,
+                                region_tag,
+                                genre_key,
+                                sort_order,
+                                hidden,
+                                is_custom
+                            ])
+                            .map_err(|e| {
+                                format!("Failed to insert migrated canonical_category ({old_id}, {pid}): {e}")
+                            })?;
+                        key_to_new_id.insert(key, new_id);
+                        id_map.insert((old_id, pid.clone()), new_id);
+                    }
+                }
+                drop(insert_cat);
+
+                // Re-bucket provider_categories rows to their provider's canonical_categories row.
+                if has_pcat_table {
+                    let pcat_rows: Vec<(i64, String, i64)> = {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT id, provider_id, canonical_category_id
+                                 FROM provider_categories
+                                 WHERE canonical_category_id IS NOT NULL",
+                            )
+                            .map_err(|e| format!("Failed to query provider_categories for re-bucket: {e}"))?;
+                        let rows = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .map_err(|e| format!("Failed to map provider_categories for re-bucket: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("Failed to collect provider_categories for re-bucket: {e}"))?;
+                        rows
+                    };
+                    let mut upd_pcat = conn
+                        .prepare(
+                            "UPDATE provider_categories SET canonical_category_id = ?1 WHERE id = ?2",
+                        )
+                        .map_err(|e| format!("Failed to prepare provider_categories re-bucket update: {e}"))?;
+                    for (pcat_id, pid, old_cat_id) in pcat_rows {
+                        let new_cat_id = id_map.get(&(old_cat_id, pid)).copied();
+                        upd_pcat
+                            .execute(params![new_cat_id, pcat_id])
+                            .map_err(|e| format!("Failed to re-bucket provider_category {pcat_id}: {e}"))?;
+                    }
+                }
+
+                // Re-map canonical_channels.override_category_id only when provider matches; clear otherwise.
+                if has_override_col {
+                    let ch_overrides: Vec<(String, String, i64)> = {
+                        let mut stmt = conn
+                            .prepare(
+                                "SELECT id, provider_id, override_category_id
+                                 FROM canonical_channels
+                                 WHERE override_category_id IS NOT NULL",
+                            )
+                            .map_err(|e| format!("Failed to query canonical_channels overrides: {e}"))?;
+                        let rows = stmt
+                            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                            .map_err(|e| format!("Failed to map canonical_channels overrides: {e}"))?
+                            .collect::<Result<Vec<_>, _>>()
+                            .map_err(|e| format!("Failed to collect canonical_channels overrides: {e}"))?;
+                        rows
+                    };
+                    let mut upd_ch = conn
+                        .prepare(
+                            "UPDATE canonical_channels SET override_category_id = ?1 WHERE id = ?2",
+                        )
+                        .map_err(|e| format!("Failed to prepare override_category_id update: {e}"))?;
+                    for (canon_id, pid, old_cat_id) in ch_overrides {
+                        let new_cat_id = id_map.get(&(old_cat_id, pid)).copied();
+                        upd_ch
+                            .execute(params![new_cat_id, canon_id])
+                            .map_err(|e| format!("Failed to update override_category_id for '{canon_id}': {e}"))?;
+                    }
+                    drop(upd_ch);
+
+                    conn.execute(
+                        "UPDATE canonical_channels
+                         SET override_category_id = NULL
+                         WHERE override_category_id IS NOT NULL
+                           AND NOT EXISTS (
+                               SELECT 1 FROM canonical_categories_new cat
+                               WHERE cat.id = canonical_channels.override_category_id
+                                 AND cat.provider_id = canonical_channels.provider_id
+                           )",
+                        [],
+                    )
+                    .map_err(|e| format!("Failed to clear mismatched override_category_id rows: {e}"))?;
+                }
+
+                conn.execute_batch(
+                    "DROP TABLE canonical_categories;
+                     ALTER TABLE canonical_categories_new RENAME TO canonical_categories;",
+                )
+                .map_err(|e| format!("Failed to swap canonical_categories_new: {e}"))?;
+
+                Ok(())
+            })();
+
+            let finalize_res = if rebuild_res.is_ok() {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| format!("Failed to commit canonical_categories rebuild tx: {e}"))
+            } else {
+                let _ = conn.execute_batch("ROLLBACK;");
+                rebuild_res
+            };
+            let _ = conn.execute_batch("PRAGMA foreign_keys = ON;");
+            finalize_res?;
+        }
+    }
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS provider_categories (
+            id INTEGER PRIMARY KEY,
+            provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL DEFAULT 'live' CHECK (scope IN ('live', 'vod', 'series')),
+            raw_group TEXT NOT NULL,
+            normalized_key TEXT NOT NULL,
+            region_tag TEXT,
+            genre_key TEXT,
+            canonical_category_id INTEGER REFERENCES canonical_categories(id) ON DELETE SET NULL,
+            link_origin TEXT NOT NULL DEFAULT 'auto_exact' CHECK (link_origin IN ('auto_exact', 'auto_synonym', 'manual')),
+            hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+            UNIQUE (provider_id, scope, raw_group)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_canonical_categories_provider_scope
+            ON canonical_categories(provider_id, scope);
+        CREATE INDEX IF NOT EXISTS idx_provider_categories_canonical_category_id
+            ON provider_categories(canonical_category_id);
+        CREATE INDEX IF NOT EXISTS idx_provider_categories_provider_id
+            ON provider_categories(provider_id);",
+    )
+    .map_err(|e| format!("Failed to migrate Category Unifier tables: {e}"))?;
+
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "override_category_id",
+        "INTEGER REFERENCES canonical_categories(id) ON DELETE SET NULL",
+    )?;
+
+    // Ensure no cross-provider override_category_id or provider_categories link remains.
+    conn.execute(
+        "UPDATE canonical_channels
+         SET override_category_id = NULL
+         WHERE override_category_id IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM canonical_categories cat
+               WHERE cat.id = canonical_channels.override_category_id
+                 AND cat.provider_id = canonical_channels.provider_id
+           )",
+        [],
+    )
+    .map_err(|e| format!("Failed to sanitize cross-provider override_category_id: {e}"))?;
+
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_canonical_channels_override_category_id
+            ON canonical_channels(override_category_id);",
+    )
+    .map_err(|e| format!("Failed to create override_category_id index: {e}"))?;
+
+    verify_foreign_keys(conn)?;
+    Ok(())
+}
+
+pub fn validate_category_scope(scope: &str) -> Result<&'static str, String> {
+    match scope.trim() {
+        "live" => Ok("live"),
+        "vod" => Ok("vod"),
+        "series" => Ok("series"),
+        other => Err(format!(
+            "Invalid category scope '{other}': expected 'live', 'vod', or 'series'"
+        )),
+    }
+}
+
+fn sync_provider_categories_in_tx(
+    tx: &Connection,
+    provider_id: &str,
+    scope: &str,
+    raw_groups: &[String],
+) -> Result<usize, String> {
+    let valid_scope = validate_category_scope(scope)?;
+    if raw_groups.is_empty() {
+        return Ok(0);
+    }
+
+    let mut seen: HashSet<&str> = HashSet::new();
+    let mut processed = 0usize;
+
+    let mut select_existing_pc = tx
+        .prepare_cached(
+            "SELECT link_origin, hidden
+             FROM provider_categories
+             WHERE provider_id = ?1 AND scope = ?2 AND raw_group = ?3",
+        )
+        .map_err(|e| format!("Failed to prepare existing provider_category lookup: {e}"))?;
+
+    let mut insert_canon_cat = tx
+        .prepare_cached(
+            "INSERT INTO canonical_categories
+                (provider_id, scope, display_name, normalized_key, region_tag, genre_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(provider_id, scope, normalized_key) DO NOTHING",
+        )
+        .map_err(|e| format!("Failed to prepare canonical_categories insert: {e}"))?;
+
+    let mut select_canon_cat_id = tx
+        .prepare_cached(
+            "SELECT id
+             FROM canonical_categories
+             WHERE provider_id = ?1 AND scope = ?2 AND normalized_key = ?3",
+        )
+        .map_err(|e| format!("Failed to prepare canonical_categories id lookup: {e}"))?;
+
+    let mut upsert_prov_cat = tx
+        .prepare_cached(
+            "INSERT INTO provider_categories
+                (provider_id, scope, raw_group, normalized_key, region_tag, genre_key,
+                 canonical_category_id, link_origin, hidden)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0)
+             ON CONFLICT(provider_id, scope, raw_group) DO UPDATE SET
+                normalized_key = excluded.normalized_key,
+                region_tag = excluded.region_tag,
+                genre_key = excluded.genre_key,
+                canonical_category_id = excluded.canonical_category_id,
+                link_origin = excluded.link_origin
+             WHERE provider_categories.link_origin != 'manual'
+               AND provider_categories.hidden = 0",
+        )
+        .map_err(|e| format!("Failed to prepare provider_categories upsert: {e}"))?;
+
+    for raw_group in raw_groups {
+        let trimmed = raw_group.trim();
+        if trimmed.is_empty() || !seen.insert(raw_group.as_str()) {
+            continue;
+        }
+
+        // Preserve manual merges/unlinks and hidden rows untouched on every sync/resync.
+        let existing: Option<(String, i64)> = select_existing_pc
+            .query_row(params![provider_id, valid_scope, raw_group], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .optional()
+            .map_err(|e| format!("Failed to inspect existing provider_category: {e}"))?;
+
+        if let Some((link_origin, hidden)) = existing {
+            if link_origin == "manual" || hidden != 0 {
+                continue;
+            }
+        }
+
+        let norm = normalize_category(raw_group);
+        let (normalized_key, display_name, region_tag, genre_key, link_origin) =
+            if norm.normalized_key.is_empty() {
+                (
+                    trimmed.to_lowercase(),
+                    trimmed.to_string(),
+                    None,
+                    None,
+                    LINK_ORIGIN_AUTO_EXACT.to_string(),
+                )
+            } else {
+                let display = if norm.display_name.is_empty() {
+                    trimmed.to_string()
+                } else {
+                    norm.display_name
+                };
+                (
+                    norm.normalized_key,
+                    display,
+                    norm.region_tag,
+                    norm.genre_key,
+                    norm.link_origin,
+                )
+            };
+
+        insert_canon_cat
+            .execute(params![
+                provider_id,
+                valid_scope,
+                display_name,
+                normalized_key,
+                region_tag,
+                genre_key
+            ])
+            .map_err(|e| format!("Failed to upsert canonical_category '{normalized_key}': {e}"))?;
+
+        let canon_cat_id: i64 = select_canon_cat_id
+            .query_row(params![provider_id, valid_scope, normalized_key], |r| r.get(0))
+            .map_err(|e| {
+                format!("Failed to resolve canonical_category id for '{provider_id}:{valid_scope}:{normalized_key}': {e}")
+            })?;
+
+        upsert_prov_cat
+            .execute(params![
+                provider_id,
+                valid_scope,
+                raw_group,
+                normalized_key,
+                region_tag,
+                genre_key,
+                canon_cat_id,
+                link_origin
+            ])
+            .map_err(|e| format!("Failed to upsert provider_category '{raw_group}': {e}"))?;
+
+        processed += 1;
+    }
+
+    Ok(processed)
+}
+
+/// Upserts distinct `(provider_id, scope, raw_group)` rows into `provider_categories` and links
+/// them to `canonical_categories` via `category_normalizer`, preserving rows where
+/// `link_origin = 'manual'` or `hidden = 1` and never touching `override_category_id`.
+pub fn sync_provider_categories_sync(
+    conn: &mut Connection,
+    provider_id: &str,
+    scope: &str,
+    raw_groups: &[String],
+) -> Result<usize, String> {
+    let valid_scope = validate_category_scope(scope)?;
+    if raw_groups.is_empty() {
+        return Ok(0);
+    }
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start category sync transaction: {e}"))?;
+    let processed = sync_provider_categories_in_tx(&tx, provider_id, valid_scope, raw_groups)?;
+    tx.commit()
+        .map_err(|e| format!("Failed to commit category sync transaction: {e}"))?;
+    Ok(processed)
+}
+
+/// One-time idempotent backfill populating `provider_categories` and `canonical_categories`
+/// from existing `provider_channels.group_name` values (`scope = 'live'`).
+pub fn backfill_categories_from_provider_channels_sync(
+    conn: &mut Connection,
+) -> Result<usize, String> {
+    let pending: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT pc.provider_id, pc.group_name
+                 FROM provider_channels pc
+                 WHERE TRIM(pc.group_name) != ''
+                   AND NOT EXISTS (
+                       SELECT 1
+                       FROM provider_categories pcat
+                       WHERE pcat.provider_id = pc.provider_id
+                         AND pcat.scope = 'live'
+                         AND pcat.raw_group = pc.group_name
+                   )
+                 ORDER BY pc.provider_id ASC, pc.group_name ASC",
+            )
+            .map_err(|e| format!("Failed to prepare category backfill query: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| format!("Failed to query category backfill rows: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read category backfill rows: {e}"))?
+    };
+
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let mut by_provider: HashMap<String, Vec<String>> = HashMap::new();
+    for (provider_id, group_name) in pending {
+        by_provider.entry(provider_id).or_default().push(group_name);
+    }
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start category backfill transaction: {e}"))?;
+    let mut total = 0usize;
+    for (provider_id, groups) in by_provider {
+        total += sync_provider_categories_in_tx(&tx, &provider_id, "live", &groups)?;
+    }
+    tx.commit()
+        .map_err(|e| format!("Failed to commit category backfill transaction: {e}"))?;
+    Ok(total)
+}
+
+/// Returns unified canonical categories for the given `(provider_id, scope)` with deduplicated
+/// `canonical_channel_count` (only populated for `scope = 'live'`) and mapped `raw_group_count`.
+pub fn get_unified_categories_sync(
+    conn: &Connection,
+    provider_id: &str,
+    scope: &str,
+    include_hidden: bool,
+) -> Result<Vec<UnifiedCategorySummary>, String> {
+    let valid_scope = validate_category_scope(scope)?;
+    let include_hidden_int: i64 = if include_hidden { 1 } else { 0 };
+
+    let mut stmt = conn
+        .prepare(
+            "WITH raw_counts AS (
+                SELECT canonical_category_id AS cat_id, COUNT(*) AS cnt
+                FROM provider_categories
+                WHERE provider_id = ?1
+                  AND scope = ?2
+                  AND canonical_category_id IS NOT NULL
+                  AND (?3 = 1 OR hidden = 0)
+                GROUP BY canonical_category_id
+            ),
+            live_channel_members AS (
+                SELECT cc.override_category_id AS cat_id, cc.id AS canon_id
+                FROM canonical_channels cc
+                WHERE ?2 = 'live'
+                  AND cc.provider_id = ?1
+                  AND cc.override_category_id IS NOT NULL
+                  AND EXISTS (
+                      SELECT 1
+                      FROM provider_channels pc_a
+                      WHERE pc_a.canonical_channel_id = cc.id
+                        AND pc_a.provider_id = ?1
+                        AND pc_a.is_active = 1
+                  )
+                UNION
+                SELECT pcat.canonical_category_id AS cat_id, cc.id AS canon_id
+                FROM canonical_channels cc
+                INNER JOIN provider_channels pc
+                    ON pc.canonical_channel_id = cc.id
+                   AND pc.provider_id = ?1
+                   AND pc.is_active = 1
+                INNER JOIN provider_categories pcat
+                    ON pcat.provider_id = pc.provider_id
+                   AND pcat.scope = 'live'
+                   AND pcat.raw_group = pc.group_name
+                WHERE ?2 = 'live'
+                  AND cc.provider_id = ?1
+                  AND cc.override_category_id IS NULL
+                  AND pcat.canonical_category_id IS NOT NULL
+                  AND (?3 = 1 OR pcat.hidden = 0)
+            ),
+            channel_counts AS (
+                SELECT cat_id, COUNT(DISTINCT canon_id) AS cnt
+                FROM live_channel_members
+                GROUP BY cat_id
+            )
+            SELECT
+                cat.id,
+                cat.provider_id,
+                cat.scope,
+                cat.display_name,
+                cat.normalized_key,
+                cat.region_tag,
+                cat.genre_key,
+                cat.sort_order,
+                cat.hidden,
+                cat.is_custom,
+                COALESCE(ch.cnt, 0) AS canonical_channel_count,
+                COALESCE(rc.cnt, 0) AS raw_group_count
+            FROM canonical_categories cat
+            LEFT JOIN channel_counts ch ON ch.cat_id = cat.id
+            LEFT JOIN raw_counts rc ON rc.cat_id = cat.id
+            WHERE cat.provider_id = ?1
+              AND cat.scope = ?2
+              AND (?3 = 1 OR cat.hidden = 0)
+              AND (?3 = 1 OR ?2 != 'live' OR COALESCE(ch.cnt, 0) > 0)
+            ORDER BY cat.sort_order ASC, LOWER(cat.display_name) ASC, cat.id ASC",
+        )
+        .map_err(|e| format!("Failed to prepare unified categories query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![provider_id, valid_scope, include_hidden_int], |r| {
+            Ok(UnifiedCategorySummary {
+                id: r.get(0)?,
+                provider_id: r.get(1)?,
+                scope: r.get(2)?,
+                display_name: r.get(3)?,
+                normalized_key: r.get(4)?,
+                region_tag: r.get(5)?,
+                genre_key: r.get(6)?,
+                sort_order: r.get(7)?,
+                hidden: r.get::<_, i64>(8)? != 0,
+                is_custom: r.get::<_, i64>(9)? != 0,
+                canonical_channel_count: r.get::<_, i64>(10)?.max(0) as usize,
+                raw_group_count: r.get::<_, i64>(11)?.max(0) as usize,
+            })
+        })
+        .map_err(|e| format!("Failed to execute unified categories query: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("Failed to read unified category row: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// Returns raw `provider_categories` rows for the given `(provider_id, scope)`.
+pub fn get_provider_categories_sync(
+    conn: &Connection,
+    provider_id: &str,
+    scope: &str,
+) -> Result<Vec<ProviderCategoryRow>, String> {
+    let valid_scope = validate_category_scope(scope)?;
+    let mut stmt = conn
+        .prepare(
+            "SELECT
+                pcat.id,
+                pcat.provider_id,
+                pcat.scope,
+                pcat.raw_group,
+                pcat.normalized_key,
+                pcat.region_tag,
+                pcat.genre_key,
+                pcat.canonical_category_id,
+                cc.display_name,
+                pcat.link_origin,
+                pcat.hidden
+             FROM provider_categories pcat
+             LEFT JOIN canonical_categories cc
+                ON cc.id = pcat.canonical_category_id
+             WHERE pcat.provider_id = ?1
+               AND pcat.scope = ?2
+             ORDER BY LOWER(pcat.raw_group) ASC, pcat.id ASC",
+        )
+        .map_err(|e| format!("Failed to prepare provider categories query: {e}"))?;
+
+    let rows = stmt
+        .query_map(params![provider_id, valid_scope], |r| {
+            Ok(ProviderCategoryRow {
+                id: r.get(0)?,
+                provider_id: r.get(1)?,
+                scope: r.get(2)?,
+                raw_group: r.get(3)?,
+                normalized_key: r.get(4)?,
+                region_tag: r.get(5)?,
+                genre_key: r.get(6)?,
+                canonical_category_id: r.get(7)?,
+                canonical_display_name: r.get(8)?,
+                link_origin: r.get(9)?,
+                hidden: r.get::<_, i64>(10)? != 0,
+            })
+        })
+        .map_err(|e| format!("Failed to execute provider categories query: {e}"))?;
+
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row.map_err(|e| format!("Failed to read provider category row: {e}"))?);
+    }
+    Ok(out)
+}
+
+/// Returns deduplicated `ChannelItem` rows (one row per `canonical_id`) inside the given
+/// `canonical_category_id` scoped strictly to that category's `provider_id`.
+pub fn get_channels_for_canonical_category_sync(
+    conn: &Connection,
+    canonical_category_id: i64,
+) -> Result<Vec<ChannelItem>, String> {
+    get_channels_for_canonical_category_with_mode_sync(conn, canonical_category_id, true)
+}
+
+/// Returns channels inside `canonical_category_id` strictly scoped to its `provider_id`.
+/// When `channel_merging_enabled == false`, returns 1 row per active `provider_channel`
+/// while preserving its `probe_telemetry` resolution badge.
+pub fn get_channels_for_canonical_category_with_mode_sync(
+    conn: &Connection,
+    canonical_category_id: i64,
+    channel_merging_enabled: bool,
+) -> Result<Vec<ChannelItem>, String> {
+    let cat_meta: Option<(String, String)> = conn
+        .query_row(
+            "SELECT provider_id, scope FROM canonical_categories WHERE id = ?1",
+            params![canonical_category_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to inspect canonical category {canonical_category_id}: {e}"))?;
+
+    let Some((cat_provider_id, cat_scope)) = cat_meta else {
+        return Ok(Vec::new());
+    };
+    if cat_scope != "live" {
+        return Ok(Vec::new());
+    }
+
+    let canon_ids: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT DISTINCT cc.id
+                 FROM canonical_channels cc
+                 WHERE cc.provider_id = ?2
+                   AND (
+                        (
+                            cc.override_category_id = ?1
+                            AND EXISTS (
+                                SELECT 1
+                                FROM provider_channels pc_a
+                                WHERE pc_a.canonical_channel_id = cc.id
+                                  AND pc_a.provider_id = ?2
+                                  AND pc_a.is_active = 1
+                            )
+                        )
+                        OR (
+                            cc.override_category_id IS NULL
+                            AND EXISTS (
+                                SELECT 1
+                                FROM provider_channels pc
+                                INNER JOIN provider_categories pcat
+                                    ON pcat.provider_id = pc.provider_id
+                                   AND pcat.scope = 'live'
+                                   AND pcat.raw_group = pc.group_name
+                                WHERE pc.canonical_channel_id = cc.id
+                                  AND pc.provider_id = ?2
+                                  AND pc.is_active = 1
+                                  AND pcat.canonical_category_id = ?1
+                            )
+                        )
+                   )
+                 ORDER BY LOWER(cc.display_name) ASC, cc.id ASC",
+            )
+            .map_err(|e| format!("Failed to prepare canonical category channels query: {e}"))?;
+
+        let rows = stmt
+            .query_map(params![canonical_category_id, cat_provider_id], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed to execute canonical category channels query: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read canonical category channel id: {e}"))?
+    };
+
+    if canon_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let now_ts = Utc::now().timestamp();
+    let feeds_map = load_canonical_feeds_map_sync(conn, &canon_ids, now_ts)?;
+    let category_id_str = canonical_category_id.to_string();
+
+    if !channel_merging_enabled {
+        let mut raw_out = Vec::new();
+        for canon_id in canon_ids {
+            if let Some((_, _, feeds)) = feeds_map.get(&canon_id) {
+                for feed in feeds {
+                    if feed.provider_id != cat_provider_id {
+                        continue;
+                    }
+                    if let Some(item) = build_canonical_channel_item(
+                        canon_id.clone(),
+                        &feed.raw_name,
+                        feed.logo_url.as_deref(),
+                        category_id_str.clone(),
+                        vec![feed.clone()],
+                    ) {
+                        raw_out.push(item);
+                    }
+                }
+            }
+        }
+        return Ok(raw_out);
+    }
+
+    let mut out = Vec::with_capacity(canon_ids.len());
+    for canon_id in canon_ids {
+        if let Some((canon_name, canon_logo, feeds)) = feeds_map.get(&canon_id) {
+            let same_provider_feeds: Vec<ChannelFeedDto> = feeds
+                .iter()
+                .filter(|f| f.provider_id == cat_provider_id)
+                .cloned()
+                .collect();
+            if let Some(item) = build_canonical_channel_item(
+                canon_id,
+                canon_name,
+                canon_logo.as_deref(),
+                category_id_str.clone(),
+                same_provider_feeds,
+            ) {
+                out.push(item);
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// Manually merges one or more `provider_categories` rows into `target_canonical_category_id`,
+/// setting `link_origin = 'manual'`. Rejects empty input, missing rows, `provider_id` mismatches,
+/// and `scope` mismatches.
+pub fn merge_categories_sync(
+    conn: &mut Connection,
+    source_ids: &[i64],
+    target_canonical_category_id: i64,
+) -> Result<usize, String> {
+    if source_ids.is_empty() {
+        return Err("source_ids must not be empty".to_string());
+    }
+
+    let mut unique_ids: Vec<i64> = Vec::with_capacity(source_ids.len());
+    let mut seen: HashSet<i64> = HashSet::new();
+    for &id in source_ids {
+        if seen.insert(id) {
+            unique_ids.push(id);
+        }
+    }
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start merge_categories transaction: {e}"))?;
+
+    let (target_provider_id, target_scope): (String, String) = tx
+        .query_row(
+            "SELECT provider_id, scope FROM canonical_categories WHERE id = ?1",
+            params![target_canonical_category_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to look up target canonical category: {e}"))?
+        .ok_or_else(|| {
+            format!("Target canonical category {target_canonical_category_id} not found")
+        })?;
+
+    let mut updated = 0usize;
+    {
+        let mut select_src = tx
+            .prepare_cached("SELECT provider_id, scope FROM provider_categories WHERE id = ?1")
+            .map_err(|e| format!("Failed to prepare source category lookup: {e}"))?;
+        let mut update_src = tx
+            .prepare_cached(
+                "UPDATE provider_categories
+                 SET canonical_category_id = ?1,
+                     link_origin = 'manual'
+                 WHERE id = ?2",
+            )
+            .map_err(|e| format!("Failed to prepare provider category merge update: {e}"))?;
+
+        for src_id in &unique_ids {
+            let (src_provider_id, src_scope): (String, String) = select_src
+                .query_row(params![src_id], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()
+                .map_err(|e| format!("Failed to look up provider category {src_id}: {e}"))?
+                .ok_or_else(|| format!("Provider category {src_id} not found"))?;
+
+            if src_provider_id != target_provider_id {
+                return Err(format!(
+                    "Provider mismatch: cannot merge category {src_id} from provider '{src_provider_id}' into canonical category {target_canonical_category_id} owned by provider '{target_provider_id}'"
+                ));
+            }
+            if src_scope != target_scope {
+                return Err(format!(
+                    "Scope mismatch: cannot merge '{src_scope}' category {src_id} into '{target_scope}' canonical category {target_canonical_category_id}"
+                ));
+            }
+
+            updated += update_src
+                .execute(params![target_canonical_category_id, src_id])
+                .map_err(|e| format!("Failed to merge provider category {src_id}: {e}"))?;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit merge_categories transaction: {e}"))?;
+
+    Ok(updated)
+}
+
+/// Renames a canonical category's `display_name`, rejecting blank names.
+pub fn rename_canonical_category_sync(
+    conn: &Connection,
+    id: i64,
+    display_name: &str,
+) -> Result<(), String> {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return Err("Category display_name must not be blank".to_string());
+    }
+
+    let changed = conn
+        .execute(
+            "UPDATE canonical_categories SET display_name = ?1 WHERE id = ?2",
+            params![trimmed, id],
+        )
+        .map_err(|e| format!("Failed to rename canonical category {id}: {e}"))?;
+
+    if changed == 0 {
+        return Err(format!("Canonical category {id} not found"));
+    }
+
+    Ok(())
+}
+
+/// Sets `hidden` on either a `canonical_categories` row (`is_canonical = true`)
+/// or a `provider_categories` row (`is_canonical = false`).
+pub fn set_category_hidden_sync(
+    conn: &Connection,
+    id: i64,
+    is_canonical: bool,
+    hidden: bool,
+) -> Result<(), String> {
+    let hidden_int: i64 = if hidden { 1 } else { 0 };
+    let sql = if is_canonical {
+        "UPDATE canonical_categories SET hidden = ?1 WHERE id = ?2"
+    } else {
+        "UPDATE provider_categories SET hidden = ?1 WHERE id = ?2"
+    };
+
+    let changed = conn
+        .execute(sql, params![hidden_int, id])
+        .map_err(|e| format!("Failed to update hidden flag for category {id}: {e}"))?;
+
+    if changed == 0 {
+        let kind = if is_canonical {
+            "Canonical"
+        } else {
+            "Provider"
+        };
+        return Err(format!("{kind} category {id} not found"));
+    }
+
+    Ok(())
+}
+
+/// Creates a user-defined canonical category scoped to `provider_id` with `is_custom = 1`.
+pub fn create_custom_category_sync(
+    conn: &Connection,
+    provider_id: &str,
+    scope: &str,
+    display_name: &str,
+) -> Result<UnifiedCategorySummary, String> {
+    let valid_provider = provider_id.trim();
+    if valid_provider.is_empty() {
+        return Err("provider_id must not be blank".to_string());
+    }
+    let valid_scope = validate_category_scope(scope)?;
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() {
+        return Err("Category display_name must not be blank".to_string());
+    }
+
+    let slug = {
+        let norm = normalize_category(trimmed);
+        if !norm.normalized_key.is_empty() {
+            norm.normalized_key
+        } else {
+            trimmed.to_lowercase()
+        }
+    };
+    let normalized_key = format!("custom:{slug}");
+
+    let existing: Option<i64> = conn
+        .query_row(
+            "SELECT id FROM canonical_categories
+             WHERE provider_id = ?1 AND scope = ?2 AND normalized_key = ?3",
+            params![valid_provider, valid_scope, normalized_key],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to check existing custom category: {e}"))?;
+
+    if existing.is_some() {
+        return Err(format!(
+            "A custom category named '{trimmed}' already exists for provider '{valid_provider}' in scope '{valid_scope}'"
+        ));
+    }
+
+    conn.execute(
+        "INSERT INTO canonical_categories
+            (provider_id, scope, display_name, normalized_key, region_tag, genre_key, sort_order, hidden, is_custom)
+         VALUES (?1, ?2, ?3, ?4, NULL, NULL, 100, 0, 1)",
+        params![valid_provider, valid_scope, trimmed, normalized_key],
+    )
+    .map_err(|e| format!("Failed to create custom category '{trimmed}': {e}"))?;
+
+    let id = conn.last_insert_rowid();
+    Ok(UnifiedCategorySummary {
+        id,
+        provider_id: valid_provider.to_string(),
+        scope: valid_scope.to_string(),
+        display_name: trimmed.to_string(),
+        normalized_key,
+        region_tag: None,
+        genre_key: None,
+        sort_order: 100,
+        hidden: false,
+        is_custom: true,
+        canonical_channel_count: 0,
+        raw_group_count: 0,
+    })
+}
+
+/// Assigns or clears (`None`) `canonical_channels.override_category_id`.
+/// Hard-rejects cross-provider or non-live assignments.
+pub fn assign_channel_category_sync(
+    conn: &Connection,
+    canonical_id: &str,
+    canonical_category_id: Option<i64>,
+) -> Result<(), String> {
+    let channel_provider_id: String = conn
+        .query_row(
+            "SELECT provider_id FROM canonical_channels WHERE id = ?1",
+            params![canonical_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to look up canonical channel '{canonical_id}': {e}"))?
+        .ok_or_else(|| format!("Canonical channel '{canonical_id}' not found"))?;
+
+    if let Some(cat_id) = canonical_category_id {
+        let (cat_provider_id, scope): (String, String) = conn
+            .query_row(
+                "SELECT provider_id, scope FROM canonical_categories WHERE id = ?1",
+                params![cat_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to look up canonical category {cat_id}: {e}"))?
+            .ok_or_else(|| format!("Canonical category {cat_id} not found"))?;
+
+        if scope != "live" {
+            return Err(format!(
+                "Cannot assign live canonical channel to '{scope}' canonical category {cat_id}"
+            ));
+        }
+        if cat_provider_id != channel_provider_id {
+            return Err(format!(
+                "Provider mismatch: cannot assign channel '{canonical_id}' (provider '{channel_provider_id}') to category {cat_id} (provider '{cat_provider_id}')"
+            ));
+        }
+    }
+
+    let now = Utc::now().timestamp();
+    let changed = conn
+        .execute(
+            "UPDATE canonical_channels
+             SET override_category_id = ?1,
+                 updated_at = ?2
+             WHERE id = ?3",
+            params![canonical_category_id, now, canonical_id],
+        )
+        .map_err(|e| format!("Failed to assign category to channel '{canonical_id}': {e}"))?;
+
+    if changed == 0 {
+        return Err(format!("Canonical channel '{canonical_id}' not found"));
+    }
+
+    Ok(())
+}
+
+/// Recomputes auto-normalization mappings for all non-manual, non-hidden `provider_categories`
+/// rows in `(provider_id, scope)`. Preserves `link_origin = 'manual'`, `hidden = 1`, and never
+/// modifies `canonical_channels.override_category_id`.
+pub fn resync_auto_categories_sync(
+    conn: &mut Connection,
+    provider_id: &str,
+    scope: &str,
+) -> Result<usize, String> {
+    let valid_scope = validate_category_scope(scope)?;
+
+    let pending: Vec<String> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT raw_group
+                 FROM provider_categories
+                 WHERE provider_id = ?1
+                   AND scope = ?2
+                   AND link_origin != 'manual'
+                   AND hidden = 0
+                 ORDER BY raw_group ASC",
+            )
+            .map_err(|e| format!("Failed to prepare resync_auto_categories query: {e}"))?;
+        let rows = stmt
+            .query_map(params![provider_id, valid_scope], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("Failed to execute resync_auto_categories query: {e}"))?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read resync_auto_categories rows: {e}"))?
+    };
+
+    if pending.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start resync_auto_categories transaction: {e}"))?;
+    let total = sync_provider_categories_in_tx(&tx, provider_id, valid_scope, &pending)?;
+    tx.commit()
+        .map_err(|e| format!("Failed to commit resync_auto_categories transaction: {e}"))?;
+
+    Ok(total)
+}
+
+/// Transactionally detaches every `provider_categories` row (optionally scoped to `provider_id`
+/// and/or `scope`) into its own standalone 1-to-1 `canonical_categories` row using `raw_group`
+/// as `display_name` (`link_origin = 'auto_exact'`), resets `canonical_channels.override_category_id`
+/// for affected live channels, preserves `provider_categories.hidden`, and deletes orphaned
+/// non-custom merged `canonical_categories`.
+pub fn unmerge_all_categories_sync(
+    conn: &mut Connection,
+    provider_id: Option<&str>,
+    scope: Option<&str>,
+) -> Result<UnmergeSummary, String> {
+    let valid_scope = match scope {
+        Some(s) if !s.trim().is_empty() => Some(validate_category_scope(s)?),
+        _ => None,
+    };
+    let valid_pid = provider_id.map(str::trim).filter(|s| !s.is_empty());
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start unmerge_all_categories transaction: {e}"))?;
+
+    // Snapshot matching provider_categories rows.
+    let rows: Vec<(i64, String, String, String, Option<String>, Option<String>, Option<i64>)> = {
+        let mut stmt = tx
+            .prepare(
+                "SELECT id, provider_id, scope, raw_group, region_tag, genre_key, canonical_category_id
+                 FROM provider_categories
+                 WHERE (?1 IS NULL OR provider_id = ?1)
+                   AND (?2 IS NULL OR scope = ?2)
+                 ORDER BY provider_id ASC, scope ASC, id ASC",
+            )
+            .map_err(|e| format!("Failed to prepare unmerge_all_categories select: {e}"))?;
+        let rows = stmt
+            .query_map(params![valid_pid, valid_scope], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to execute unmerge_all_categories select: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read unmerge_all_categories rows: {e}"))?;
+        rows
+    };
+
+    // Count groups that currently have > 1 provider_categories row attached.
+    let mut group_counts: HashMap<i64, usize> = HashMap::new();
+    for (_, _, _, _, _, _, canon_id) in &rows {
+        if let Some(cid) = canon_id {
+            *group_counts.entry(*cid).or_insert(0) += 1;
+        }
+    }
+    let affected_groups = group_counts.values().filter(|&&cnt| cnt > 1).count();
+    let affected_feeds = rows.len();
+
+    let mut used_keys: HashSet<(String, String, String)> = HashSet::new();
+    {
+        let mut insert_cat = tx
+            .prepare_cached(
+                "INSERT INTO canonical_categories
+                    (provider_id, scope, display_name, normalized_key, region_tag, genre_key,
+                     sort_order, hidden, is_custom)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 100, 0, 0)
+                 ON CONFLICT(provider_id, scope, normalized_key) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    region_tag = excluded.region_tag,
+                    genre_key = excluded.genre_key,
+                    hidden = 0,
+                    is_custom = 0",
+            )
+            .map_err(|e| format!("Failed to prepare standalone canonical_category insert: {e}"))?;
+        let mut select_cat_id = tx
+            .prepare_cached(
+                "SELECT id FROM canonical_categories
+                 WHERE provider_id = ?1 AND scope = ?2 AND normalized_key = ?3",
+            )
+            .map_err(|e| format!("Failed to prepare standalone canonical_category lookup: {e}"))?;
+        let mut update_pcat = tx
+            .prepare_cached(
+                "UPDATE provider_categories
+                 SET canonical_category_id = ?1,
+                     link_origin = 'auto_exact'
+                 WHERE id = ?2",
+            )
+            .map_err(|e| format!("Failed to prepare provider_category detach update: {e}"))?;
+
+        for (pcat_id, pid, row_scope, raw_group, region_tag, genre_key, _) in &rows {
+            let base_key = format!("raw:{}", raw_group.trim().to_lowercase());
+            let mut key = base_key.clone();
+            if !used_keys.insert((pid.clone(), row_scope.clone(), key.clone())) {
+                key = format!("{base_key}::{pcat_id}");
+                used_keys.insert((pid.clone(), row_scope.clone(), key.clone()));
+            }
+            insert_cat
+                .execute(params![pid, row_scope, raw_group, key, region_tag, genre_key])
+                .map_err(|e| format!("Failed to create standalone category for '{raw_group}': {e}"))?;
+            let new_cat_id: i64 = select_cat_id
+                .query_row(params![pid, row_scope, key], |r| r.get(0))
+                .map_err(|e| format!("Failed to resolve standalone category id for '{raw_group}': {e}"))?;
+            // Note: intentionally preserves provider_categories.hidden intact.
+            update_pcat
+                .execute(params![new_cat_id, pcat_id])
+                .map_err(|e| format!("Failed to detach provider_category {pcat_id}: {e}"))?;
+        }
+    }
+
+    // Reset canonical_channels.override_category_id for affected live channels.
+    if valid_scope.is_none() || valid_scope == Some("live") {
+        tx.execute(
+            "UPDATE canonical_channels
+             SET override_category_id = NULL
+             WHERE (?1 IS NULL OR provider_id = ?1)
+               AND override_category_id IS NOT NULL",
+            params![valid_pid],
+        )
+        .map_err(|e| format!("Failed to clear override_category_id: {e}"))?;
+    }
+
+    // Delete orphaned non-custom canonical_categories matching the filter.
+    tx.execute(
+        "DELETE FROM canonical_categories
+         WHERE is_custom = 0
+           AND (?1 IS NULL OR provider_id = ?1)
+           AND (?2 IS NULL OR scope = ?2)
+           AND NOT EXISTS (
+               SELECT 1 FROM provider_categories pcat
+               WHERE pcat.canonical_category_id = canonical_categories.id
+           )
+           AND NOT EXISTS (
+               SELECT 1 FROM canonical_channels cc
+               WHERE cc.override_category_id = canonical_categories.id
+           )",
+        params![valid_pid, valid_scope],
+    )
+    .map_err(|e| format!("Failed to delete orphaned merged canonical_categories: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit unmerge_all_categories transaction: {e}"))?;
+
+    Ok(UnmergeSummary {
+        affected_groups,
+        affected_feeds,
+        setting_enabled: false,
+    })
+}
+
 pub fn upsert_provider_sync(
     conn: &Connection,
     id: &str,
@@ -561,6 +2707,18 @@ pub fn upsert_live_channels_sync(
     provider_id: &str,
     channels: &[(ChannelItem, String)],
 ) -> Result<usize, String> {
+    upsert_live_channels_with_options_sync(conn, provider_id, channels, true, true)
+}
+
+/// Inserts/updates live channels for `provider_id`, respecting `auto_merge_channels` and
+/// `auto_unify_categories`. Always strictly scoped to `provider_id`.
+pub fn upsert_live_channels_with_options_sync(
+    conn: &mut Connection,
+    provider_id: &str,
+    channels: &[(ChannelItem, String)],
+    auto_merge_channels: bool,
+    auto_unify_categories: bool,
+) -> Result<usize, String> {
     if channels.is_empty() {
         return Ok(0);
     }
@@ -574,9 +2732,9 @@ pub fn upsert_live_channels_sync(
         let mut insert_canon = tx
             .prepare_cached(
                 "INSERT INTO canonical_channels
-                    (id, display_name, normalized_name, group_name, logo_url, pinned_source_id,
+                    (id, provider_id, display_name, normalized_name, group_name, logo_url, pinned_source_id,
                      digits_sig, timeshift, lang_family, region_tag, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6, ?7, ?8, ?9, ?10, ?10)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?11)
                  ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name,
                     normalized_name = excluded.normalized_name,
@@ -624,7 +2782,8 @@ pub fn upsert_live_channels_sync(
             .prepare_cached(
                 "SELECT cc.id
                  FROM canonical_channels cc
-                 WHERE cc.normalized_name = ?1
+                 WHERE cc.provider_id = ?7
+                   AND cc.normalized_name = ?1
                    AND cc.digits_sig = ?2
                    AND cc.timeshift = ?3
                    AND cc.lang_family = ?4
@@ -672,7 +2831,8 @@ pub fn upsert_live_channels_sync(
             let target_canon = if let Some(existing) = existing_canon {
                 existing
             } else {
-                let matched_exact = if !norm.lang_family.is_empty()
+                let matched_exact = if auto_merge_channels
+                    && !norm.lang_family.is_empty()
                     && !norm.normalized_name.is_empty()
                 {
                     find_exact_canon
@@ -683,7 +2843,8 @@ pub fn upsert_live_channels_sync(
                                 norm.timeshift,
                                 norm.lang_family,
                                 norm.region_tag,
-                                pc_id
+                                pc_id,
+                                provider_id
                             ],
                             |row| row.get::<_, String>(0),
                         )
@@ -709,6 +2870,7 @@ pub fn upsert_live_channels_sync(
                     insert_canon
                         .execute(params![
                             canon_id,
+                            provider_id,
                             ch.name,
                             norm.normalized_name,
                             group_name,
@@ -751,6 +2913,22 @@ pub fn upsert_live_channels_sync(
                 .map_err(|e| format!("Failed to upsert provider channel: {e}"))?;
             count += 1;
         }
+
+        if auto_unify_categories {
+            let distinct_groups: Vec<String> = {
+                let mut seen = HashSet::new();
+                let mut groups = Vec::new();
+                for (_, group_name) in channels {
+                    if !group_name.trim().is_empty() && seen.insert(group_name.as_str()) {
+                        groups.push(group_name.clone());
+                    }
+                }
+                groups
+            };
+            if !distinct_groups.is_empty() {
+                sync_provider_categories_in_tx(&tx, provider_id, "live", &distinct_groups)?;
+            }
+        }
     }
 
     tx.commit()
@@ -763,6 +2941,34 @@ pub fn pin_canonical_source_sync(
     canonical_channel_id: &str,
     provider_channel_id: Option<&str>,
 ) -> Result<(), String> {
+    let canon_provider_id: String = conn
+        .query_row(
+            "SELECT provider_id FROM canonical_channels WHERE id = ?1",
+            params![canonical_channel_id],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to look up canonical channel '{canonical_channel_id}': {e}"))?
+        .ok_or_else(|| format!("Canonical channel '{canonical_channel_id}' not found"))?;
+
+    if let Some(pc_id) = provider_channel_id {
+        let pc_provider_id: String = conn
+            .query_row(
+                "SELECT provider_id FROM provider_channels WHERE id = ?1",
+                params![pc_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| format!("Failed to look up provider channel '{pc_id}': {e}"))?
+            .ok_or_else(|| format!("Provider channel '{pc_id}' not found"))?;
+
+        if pc_provider_id != canon_provider_id {
+            return Err(format!(
+                "Provider mismatch: cannot pin source '{pc_id}' (provider '{pc_provider_id}') onto canonical channel '{canonical_channel_id}' (provider '{canon_provider_id}')"
+            ));
+        }
+    }
+
     let now = Utc::now().timestamp();
     conn.execute(
         "UPDATE canonical_channels SET pinned_source_id = ?1, updated_at = ?2 WHERE id = ?3",
@@ -1036,7 +3242,10 @@ pub fn load_canonical_feeds_map_sync(
                 COALESCE(pt.consecutive_failures, 0),
                 COALESCE(pt.cooldown_until, 0)
              FROM canonical_channels cc
-             INNER JOIN provider_channels pc ON pc.canonical_channel_id = cc.id AND pc.is_active = 1
+             INNER JOIN provider_channels pc
+                ON pc.canonical_channel_id = cc.id
+               AND pc.provider_id = cc.provider_id
+               AND pc.is_active = 1
              LEFT JOIN providers p ON p.id = pc.provider_id
              LEFT JOIN probe_telemetry pt ON pt.provider_channel_id = pc.id
              WHERE cc.id IN ({placeholders})"
@@ -1296,6 +3505,74 @@ pub fn collapse_channels_to_canonical_sync(
     Ok(out)
 }
 
+/// Enriches unmerged `ChannelItem`s (1 row per `provider_channel`) with each feed's own
+/// `probe_telemetry` badges without collapsing merged canonical groups.
+pub fn enrich_unmerged_channels_sync(
+    conn: &Connection,
+    provider_id: &str,
+    items: &[ChannelItem],
+) -> Result<Vec<ChannelItem>, String> {
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let remote_ids: Vec<String> = items.iter().map(|c| c.id.clone()).collect();
+    let telemetry_list = get_channel_telemetry_sync(conn, provider_id, &remote_ids)?;
+    let tel_map: HashMap<String, ChannelTelemetry> = telemetry_list
+        .into_iter()
+        .map(|t| (t.remote_id.clone(), t))
+        .collect();
+
+    let mut canon_map: HashMap<String, String> = HashMap::new();
+    for chunk in remote_ids.chunks(200) {
+        let placeholders = std::iter::repeat("?")
+            .take(chunk.len())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let sql = format!(
+            "SELECT remote_id, canonical_channel_id
+             FROM provider_channels
+             WHERE provider_id = ? AND remote_id IN ({placeholders})"
+        );
+        let mut bind = Vec::with_capacity(chunk.len() + 1);
+        bind.push(rusqlite::types::Value::Text(provider_id.to_string()));
+        for rid in chunk {
+            bind.push(rusqlite::types::Value::Text(rid.clone()));
+        }
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| format!("Failed to query canonical ids for unmerged channels: {e}"))?;
+        let rows = stmt
+            .query_map(params_from_iter(bind), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Failed to execute unmerged canonical lookup: {e}"))?;
+        for row in rows {
+            let (rid, cid) =
+                row.map_err(|e| format!("Failed to read unmerged canonical row: {e}"))?;
+            canon_map.insert(rid, cid);
+        }
+    }
+
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let mut row = item.clone();
+        row.canonical_id = canon_map
+            .get(&item.id)
+            .cloned()
+            .or_else(|| Some(canonical_channel_id_for(provider_id, &item.id)));
+        row.feed_count = 1;
+        row.feeds = Vec::new();
+        if let Some(tel) = tel_map.get(&item.id) {
+            row.best_is_fake_4k = tel.is_fake_4k;
+            row.best_resolution_label =
+                format_probed_resolution_label(&tel.status, tel.height, tel.fps, tel.is_fake_4k);
+        }
+        out.push(row);
+    }
+    Ok(out)
+}
+
 pub fn get_canonical_channel_for_remote_sync(
     conn: &Connection,
     provider_id: &str,
@@ -1368,8 +3645,8 @@ mod tests {
         // Inserting canonical_channel with a non-NULL missing pinned_source_id must fail.
         let bad_pin = conn.execute(
             "INSERT INTO canonical_channels
-                (id, display_name, normalized_name, pinned_source_id, created_at, updated_at)
-             VALUES ('c1', 'Test', 'test', 'nonexistent-pc', 1, 1)",
+                (id, provider_id, display_name, normalized_name, pinned_source_id, created_at, updated_at)
+             VALUES ('c1', 'p1', 'Test', 'test', 'nonexistent-pc', 1, 1)",
             [],
         );
         assert!(bad_pin.is_err(), "FK constraint must reject missing pinned_source_id");
@@ -1436,8 +3713,8 @@ mod tests {
 
         upsert_provider_sync(&conn, "p1", "Provider One", "xtream", "acct-1").unwrap();
         conn.execute(
-            "INSERT INTO canonical_channels (id, display_name, normalized_name, pinned_source_id, created_at, updated_at)
-             VALUES ('c1', 'Ch', 'ch', NULL, 1, 1)",
+            "INSERT INTO canonical_channels (id, provider_id, display_name, normalized_name, pinned_source_id, created_at, updated_at)
+             VALUES ('c1', 'p1', 'Ch', 'ch', NULL, 1, 1)",
             [],
         )
         .unwrap();
@@ -1610,5 +3887,921 @@ mod tests {
         let rest_ids: Vec<&str> = row.feeds[1..].iter().map(|f| f.remote_id.as_str()).collect();
         assert!(rest_ids.contains(&"509"));
         assert!(rest_ids.contains(&"510"));
+    }
+
+    #[test]
+    fn category_unifier_migration_is_idempotent_and_enforces_constraints() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let conn = db.conn.lock().unwrap();
+
+        // Running initialization and migration a second time must be idempotent.
+        init_schema(&conn).expect("second init_schema must succeed");
+        migrate_phase2_schema(&conn).expect("second migrate_phase2_schema must succeed");
+        migrate_category_unifier_schema(&conn)
+            .expect("second migrate_category_unifier_schema must succeed");
+
+        let fk_enabled: i64 = conn
+            .query_row("PRAGMA foreign_keys;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(fk_enabled, 1, "PRAGMA foreign_keys must be ON");
+
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        // scope CHECK must reject invalid values on both canonical_categories and provider_categories.
+        let bad_canon_scope = conn.execute(
+            "INSERT INTO canonical_categories (provider_id, scope, display_name, normalized_key)
+             VALUES ('p1', 'radio', 'Radio', 'radio')",
+            [],
+        );
+        assert!(bad_canon_scope.is_err(), "canonical_categories.scope CHECK must reject 'radio'");
+
+        let bad_prov_scope = conn.execute(
+            "INSERT INTO provider_categories (provider_id, scope, raw_group, normalized_key)
+             VALUES ('p1', 'invalid', 'Group', 'group')",
+            [],
+        );
+        assert!(bad_prov_scope.is_err(), "provider_categories.scope CHECK must reject 'invalid'");
+
+        // link_origin CHECK must reject invalid values.
+        let bad_origin = conn.execute(
+            "INSERT INTO provider_categories (provider_id, scope, raw_group, normalized_key, link_origin)
+             VALUES ('p1', 'live', 'Sports', 'sports', 'auto_guess')",
+            [],
+        );
+        assert!(bad_origin.is_err(), "provider_categories.link_origin CHECK must reject 'auto_guess'");
+
+        // Insert valid canonical category, provider category, and canonical channel referencing it.
+        conn.execute(
+            "INSERT INTO canonical_categories (id, provider_id, scope, display_name, normalized_key)
+             VALUES (1, 'p1', 'live', 'Sports', 'sports')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO provider_categories
+                (id, provider_id, scope, raw_group, normalized_key, canonical_category_id, link_origin)
+             VALUES (10, 'p1', 'live', 'UK | SPORTS', 'sports', 1, 'auto_exact')",
+            [],
+        )
+        .unwrap();
+
+        conn.execute(
+            "INSERT INTO canonical_channels
+                (id, provider_id, display_name, normalized_name, override_category_id, created_at, updated_at)
+             VALUES ('cc1', 'p1', 'Sky Sports', 'sky sports', 1, 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        // Deleting canonical_categories row must ON DELETE SET NULL on both child tables.
+        conn.execute("DELETE FROM canonical_categories WHERE id = 1", [])
+            .unwrap();
+
+        let pc_cat_id: Option<i64> = conn
+            .query_row(
+                "SELECT canonical_category_id FROM provider_categories WHERE id = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            pc_cat_id.is_none(),
+            "provider_categories.canonical_category_id must be set to NULL on delete"
+        );
+
+        let cc_override_id: Option<i64> = conn
+            .query_row(
+                "SELECT override_category_id FROM canonical_channels WHERE id = 'cc1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            cc_override_id.is_none(),
+            "canonical_channels.override_category_id must be set to NULL on delete"
+        );
+    }
+
+    #[test]
+    fn live_and_vod_uk_movies_stay_separate_canonical_categories() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider One", "xtream", "acct-1").unwrap();
+
+        upsert_live_channels_sync(
+            &mut conn,
+            "p1",
+            &[(sample_channel("10", "Sky Cinema"), "UK | MOVIES 4K".to_string())],
+        )
+        .unwrap();
+
+        let vod_synced = sync_provider_categories_sync(
+            &mut conn,
+            "p1",
+            "vod",
+            &["UK: Films HD".to_string()],
+        )
+        .unwrap();
+        assert_eq!(vod_synced, 1);
+
+        let live_cats = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        let vod_cats = get_unified_categories_sync(&conn, "p1", "vod", false).unwrap();
+        let series_cats = get_unified_categories_sync(&conn, "p1", "series", false).unwrap();
+
+        assert_eq!(live_cats.len(), 1);
+        assert_eq!(vod_cats.len(), 1);
+        assert!(series_cats.is_empty());
+
+        assert_eq!(live_cats[0].display_name, "UK • Movies");
+        assert_eq!(vod_cats[0].display_name, "UK • Movies");
+        assert_eq!(live_cats[0].normalized_key, "uk:movies");
+        assert_eq!(vod_cats[0].normalized_key, "uk:movies");
+        assert_ne!(
+            live_cats[0].id, vod_cats[0].id,
+            "live and vod categories must remain distinct rows"
+        );
+        assert_eq!(live_cats[0].canonical_channel_count, 1);
+        assert_eq!(
+            vod_cats[0].canonical_channel_count, 0,
+            "vod category must not count live channels"
+        );
+
+        let live_raw = get_provider_categories_sync(&conn, "p1", "live").unwrap();
+        let vod_raw = get_provider_categories_sync(&conn, "p1", "vod").unwrap();
+        assert_eq!(live_raw.len(), 1);
+        assert_eq!(live_raw[0].raw_group, "UK | MOVIES 4K");
+        assert_eq!(live_raw[0].link_origin, "auto_exact");
+        assert_eq!(vod_raw.len(), 1);
+        assert_eq!(vod_raw[0].raw_group, "UK: Films HD");
+        assert_eq!(vod_raw[0].link_origin, "auto_synonym");
+    }
+
+    #[test]
+    fn manual_merge_hidden_and_override_category_survive_resync() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        let ch_a = sample_channel("1", "Sky Cinema Action");
+        let ch_b = sample_channel("2", "Mystery Movie Channel");
+        let ch_c = sample_channel("3", "Adult Hidden Feed");
+        upsert_live_channels_sync(
+            &mut conn,
+            "p1",
+            &[
+                (ch_a.clone(), "UK | MOVIES".to_string()),
+                (ch_b.clone(), "UK | CUSTOM GROUP".to_string()),
+                (ch_c.clone(), "UK | HIDDEN GROUP".to_string()),
+            ],
+        )
+        .unwrap();
+
+        // Create a custom canonical category for manual merge & per-channel override.
+        conn.execute(
+            "INSERT INTO canonical_categories
+                (provider_id, scope, display_name, normalized_key, sort_order, hidden, is_custom)
+             VALUES ('p1', 'live', 'My Cinema', 'custom:my_cinema', 10, 0, 1)",
+            [],
+        )
+        .unwrap();
+        let my_cinema_id: i64 = conn
+            .query_row(
+                "SELECT id FROM canonical_categories
+                 WHERE provider_id = 'p1' AND scope = 'live' AND normalized_key = 'custom:my_cinema'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        // Manual merge on raw group 'UK | CUSTOM GROUP'.
+        conn.execute(
+            "UPDATE provider_categories
+             SET canonical_category_id = ?1, link_origin = 'manual'
+             WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK | CUSTOM GROUP'",
+            params![my_cinema_id],
+        )
+        .unwrap();
+
+        // Hide raw group 'UK | HIDDEN GROUP' (and leave link_origin as auto).
+        let hidden_orig_cat_id: i64 = conn
+            .query_row(
+                "SELECT canonical_category_id FROM provider_categories
+                 WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK | HIDDEN GROUP'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE provider_categories
+             SET hidden = 1
+             WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK | HIDDEN GROUP'",
+            [],
+        )
+        .unwrap();
+
+        // Override channel #1 to 'My Cinema'.
+        let canon_a = canonical_channel_id_for("p1", "1");
+        conn.execute(
+            "UPDATE canonical_channels SET override_category_id = ?1 WHERE id = ?2",
+            params![my_cinema_id, canon_a],
+        )
+        .unwrap();
+
+        // Re-sync via category sync, live channel sync, AND backfill.
+        let resynced = sync_provider_categories_sync(
+            &mut conn,
+            "p1",
+            "live",
+            &[
+                "UK | MOVIES".to_string(),
+                "UK | CUSTOM GROUP".to_string(),
+                "UK | HIDDEN GROUP".to_string(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(resynced, 1, "manual and hidden rows must be skipped on resync");
+
+        upsert_live_channels_sync(
+            &mut conn,
+            "p1",
+            &[
+                (ch_a, "UK | MOVIES".to_string()),
+                (ch_b, "UK | CUSTOM GROUP".to_string()),
+                (ch_c, "UK | HIDDEN GROUP".to_string()),
+            ],
+        )
+        .unwrap();
+        let backfilled = backfill_categories_from_provider_channels_sync(&mut conn).unwrap();
+        assert_eq!(backfilled, 0);
+
+        // Assert manual merge preserved.
+        let (custom_cat_id, custom_origin): (Option<i64>, String) = conn
+            .query_row(
+                "SELECT canonical_category_id, link_origin FROM provider_categories
+                 WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK | CUSTOM GROUP'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(custom_cat_id, Some(my_cinema_id));
+        assert_eq!(custom_origin, "manual");
+
+        // Assert hidden = 1 preserved.
+        let (hidden_cat_id, hidden_flag): (Option<i64>, i64) = conn
+            .query_row(
+                "SELECT canonical_category_id, hidden FROM provider_categories
+                 WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK | HIDDEN GROUP'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(hidden_cat_id, Some(hidden_orig_cat_id));
+        assert_eq!(hidden_flag, 1);
+
+        // Assert override_category_id preserved.
+        let override_after: Option<i64> = conn
+            .query_row(
+                "SELECT override_category_id FROM canonical_channels WHERE id = ?1",
+                params![canon_a],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(override_after, Some(my_cinema_id));
+
+        // Assert unified category counts respect override and include_hidden.
+        let visible_cats = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        let my_cinema_vis = visible_cats.iter().find(|c| c.id == my_cinema_id).unwrap();
+        assert_eq!(my_cinema_vis.canonical_channel_count, 2, "override #1 + manual-merged #2");
+        assert_eq!(my_cinema_vis.raw_group_count, 1);
+
+        assert!(
+            !visible_cats.iter().any(|c| c.normalized_key == "uk:movies"),
+            "channel #1 moved to override_category_id leaves UK • Movies empty and auto-hidden"
+        );
+        assert!(
+            !visible_cats.iter().any(|c| c.id == hidden_orig_cat_id),
+            "category whose only raw group is hidden has 0 visible channels and must be auto-hidden"
+        );
+
+        let all_cats = get_unified_categories_sync(&conn, "p1", "live", true).unwrap();
+        let uk_movies_all = all_cats
+            .iter()
+            .find(|c| c.normalized_key == "uk:movies")
+            .unwrap();
+        assert_eq!(uk_movies_all.canonical_channel_count, 0);
+        assert!(!uk_movies_all.hidden, "empty category must keep hidden = 0 in DB");
+        let hidden_all = all_cats.iter().find(|c| c.id == hidden_orig_cat_id).unwrap();
+        assert_eq!(hidden_all.raw_group_count, 1);
+        assert_eq!(hidden_all.canonical_channel_count, 1);
+    }
+
+    #[test]
+    fn merged_channel_across_two_raw_groups_returns_single_row_with_both_feeds() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        let ch_525 = ChannelItem {
+            id: "525".into(),
+            number: "525".into(),
+            name: "UK: SKY CINEMA GREATS".into(),
+            logo: None,
+            category_id: "sky".into(),
+            cmd: "ffmpeg http://example.com/525.ts".into(),
+            has_archive: false,
+            archive_duration_hours: None,
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+        let ch_509 = ChannelItem {
+            id: "509".into(),
+            number: "509".into(),
+            name: "UK: SKY CINEMA GREATS 4K".into(),
+            logo: Some("https://img.example.com/greats.png".into()),
+            category_id: "4k".into(),
+            cmd: "ffmpeg http://example.com/509.ts".into(),
+            has_archive: true,
+            archive_duration_hours: Some(48),
+            canonical_id: None,
+            epg_id: Some("SkyCinemaGreats.uk".into()),
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+
+        upsert_live_channels_sync(
+            &mut conn,
+            "p1",
+            &[
+                (ch_525, "UK: SKY CINEMA".to_string()),
+                (ch_509, "UK | 4K MOVIES".to_string()),
+            ],
+        )
+        .unwrap();
+
+        // Merge feed #509 onto feed #525's canonical_channel_id (as channel_matcher does).
+        let canon_525 = canonical_channel_id_for("p1", "525");
+        let canon_509 = canonical_channel_id_for("p1", "509");
+        let pc_509 = provider_channel_id_for("p1", "509");
+        conn.execute(
+            "UPDATE provider_channels SET canonical_channel_id = ?1 WHERE id = ?2",
+            params![canon_525, pc_509],
+        )
+        .unwrap();
+        conn.execute(
+            "DELETE FROM canonical_channels WHERE id = ?1",
+            params![canon_509],
+        )
+        .unwrap();
+
+        // Map both raw groups to the same canonical category.
+        let target_cat_id: i64 = conn
+            .query_row(
+                "SELECT canonical_category_id FROM provider_categories
+                 WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK: SKY CINEMA'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        conn.execute(
+            "UPDATE provider_categories
+             SET canonical_category_id = ?1, link_origin = 'manual'
+             WHERE provider_id = 'p1' AND scope = 'live' AND raw_group = 'UK | 4K MOVIES'",
+            params![target_cat_id],
+        )
+        .unwrap();
+
+        let rows = get_channels_for_canonical_category_sync(&conn, target_cat_id).unwrap();
+        assert_eq!(rows.len(), 1, "merged canonical channel must appear once, not twice");
+        assert_eq!(rows[0].canonical_id.as_deref(), Some(canon_525.as_str()));
+        assert_eq!(rows[0].feed_count, 2);
+        assert_eq!(rows[0].feeds.len(), 2);
+        assert!(rows[0].has_archive);
+        assert_eq!(rows[0].archive_duration_hours, Some(48));
+
+        let feed_ids: HashSet<&str> = rows[0].feeds.iter().map(|f| f.remote_id.as_str()).collect();
+        assert!(feed_ids.contains("525"));
+        assert!(feed_ids.contains("509"));
+
+        let unified = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        let target_summary = unified.iter().find(|c| c.id == target_cat_id).unwrap();
+        assert_eq!(target_summary.canonical_channel_count, 1);
+        assert_eq!(target_summary.raw_group_count, 2);
+    }
+
+    #[test]
+    fn one_time_backfill_populates_existing_provider_channels_idempotently() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        // Simulate pre-upgrade rows already present in provider_channels without provider_categories.
+        conn.execute(
+            "INSERT INTO canonical_channels (id, provider_id, display_name, normalized_name, created_at, updated_at)
+             VALUES ('c1', 'p1', 'ESPN', 'espn', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_channels
+                (id, provider_id, remote_id, canonical_channel_id, raw_name, group_name, created_at, updated_at)
+             VALUES ('p1::1', 'p1', '1', 'c1', 'ESPN HD', 'US | SPORTS 4K', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        let first = backfill_categories_from_provider_channels_sync(&mut conn).unwrap();
+        assert_eq!(first, 1);
+
+        let second = backfill_categories_from_provider_channels_sync(&mut conn).unwrap();
+        assert_eq!(second, 0, "backfill must be idempotent");
+
+        let cats = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        assert_eq!(cats.len(), 1);
+        assert_eq!(cats[0].display_name, "US • Sports");
+        assert_eq!(cats[0].canonical_channel_count, 1);
+        assert_eq!(cats[0].raw_group_count, 1);
+    }
+
+    #[test]
+    fn empty_categories_auto_hide_without_mutating_hidden_flag() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        // Sync a provider category that has 0 active channels, plus create a custom empty category.
+        sync_provider_categories_sync(&mut conn, "p1", "live", &["UK | NEWS".to_string()]).unwrap();
+        let custom = create_custom_category_sync(&conn, "p1", "live", "My Empty Custom").unwrap();
+
+        let visible = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        assert!(
+            visible.is_empty(),
+            "0-channel categories must be excluded when include_hidden = false"
+        );
+
+        // Verify hidden column in DB remains 0 for both auto and custom empty categories.
+        let hidden_flags: Vec<i64> = {
+            let mut stmt = conn
+                .prepare("SELECT hidden FROM canonical_categories WHERE provider_id = 'p1' AND scope = 'live'")
+                .unwrap();
+            stmt.query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+        assert_eq!(hidden_flags, vec![0, 0]);
+
+        // include_hidden = true must still return both 0-channel categories, including is_custom = 1.
+        let all = get_unified_categories_sync(&conn, "p1", "live", true).unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().any(|c| c.id == custom.id && c.is_custom && c.canonical_channel_count == 0));
+        assert!(all.iter().any(|c| c.normalized_key == "uk:news" && !c.hidden && c.canonical_channel_count == 0));
+
+        // Adding an active channel makes UK • News reappear automatically.
+        upsert_live_channels_sync(
+            &mut conn,
+            "p1",
+            &[(sample_channel("1", "BBC News"), "UK | NEWS".to_string())],
+        )
+        .unwrap();
+        let visible_after_add = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        assert_eq!(visible_after_add.len(), 1);
+        assert_eq!(visible_after_add[0].normalized_key, "uk:news");
+        assert_eq!(visible_after_add[0].canonical_channel_count, 1);
+
+        // Moving the only channel to the custom category hides UK • News and shows My Empty Custom.
+        let canon_id = canonical_channel_id_for("p1", "1");
+        assign_channel_category_sync(&conn, &canon_id, Some(custom.id)).unwrap();
+        let visible_after_move = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        assert_eq!(visible_after_move.len(), 1);
+        assert_eq!(visible_after_move[0].id, custom.id);
+        assert_eq!(visible_after_move[0].canonical_channel_count, 1);
+
+        // Confirm DB hidden column for UK • News is still 0.
+        let news_hidden: i64 = conn
+            .query_row(
+                "SELECT hidden FROM canonical_categories WHERE provider_id = 'p1' AND scope = 'live' AND normalized_key = 'uk:news'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(news_hidden, 0);
+
+        // Deactivating the channel hides the custom category again; re-enabling brings it back.
+        conn.execute("UPDATE provider_channels SET is_active = 0 WHERE provider_id = 'p1'", [])
+            .unwrap();
+        assert!(get_unified_categories_sync(&conn, "p1", "live", false).unwrap().is_empty());
+
+        conn.execute("UPDATE provider_channels SET is_active = 1 WHERE provider_id = 'p1'", [])
+            .unwrap();
+        let visible_reenabled = get_unified_categories_sync(&conn, "p1", "live", false).unwrap();
+        assert_eq!(visible_reenabled.len(), 1);
+        assert_eq!(visible_reenabled[0].id, custom.id);
+    }
+
+    #[test]
+    fn migration_splits_cross_provider_channels_and_categories_preserving_telemetry() {
+        let conn = Connection::open_in_memory().expect("open in-memory sqlite");
+        init_connection(&conn, false).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE providers (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                provider_type TEXT NOT NULL,
+                account_ref TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE canonical_channels (
+                id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                normalized_name TEXT NOT NULL,
+                group_name TEXT,
+                logo_url TEXT,
+                pinned_source_id TEXT NULL,
+                digits_sig TEXT NOT NULL DEFAULT '',
+                timeshift INTEGER NOT NULL DEFAULT 0,
+                lang_family TEXT NOT NULL DEFAULT '',
+                region_tag TEXT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                override_category_id INTEGER NULL
+            );
+            CREATE TABLE provider_channels (
+                id TEXT PRIMARY KEY,
+                provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                remote_id TEXT NOT NULL,
+                canonical_channel_id TEXT NOT NULL,
+                raw_name TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '',
+                logo_url TEXT,
+                cmd TEXT NOT NULL DEFAULT '',
+                advertised_res INTEGER,
+                has_catchup INTEGER NOT NULL DEFAULT 0,
+                archive_duration_hours INTEGER,
+                is_active INTEGER NOT NULL DEFAULT 1,
+                normalized_name TEXT NOT NULL DEFAULT '',
+                tokens_json TEXT NOT NULL DEFAULT '[]',
+                digits_sig TEXT NOT NULL DEFAULT '',
+                timeshift INTEGER NOT NULL DEFAULT 0,
+                lang_family TEXT NOT NULL DEFAULT '',
+                region_tag TEXT NULL,
+                is_backup_tag INTEGER NOT NULL DEFAULT 0,
+                display_number TEXT NOT NULL DEFAULT '',
+                epg_id TEXT NULL,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                UNIQUE(provider_id, remote_id)
+            );
+            CREATE TABLE match_candidates (
+                id TEXT PRIMARY KEY,
+                provider_channel_id TEXT NOT NULL REFERENCES provider_channels(id) ON DELETE CASCADE,
+                canonical_channel_id TEXT NOT NULL,
+                score REAL NOT NULL,
+                reason TEXT,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at INTEGER NOT NULL,
+                UNIQUE(provider_channel_id, canonical_channel_id)
+            );
+            CREATE TABLE probe_telemetry (
+                provider_channel_id TEXT PRIMARY KEY REFERENCES provider_channels(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'unknown',
+                width INTEGER,
+                height INTEGER,
+                fps REAL,
+                video_codec TEXT,
+                audio_codec TEXT,
+                bitrate_bps INTEGER,
+                source TEXT NOT NULL DEFAULT 'unknown',
+                last_probed_at INTEGER,
+                last_alive_at INTEGER,
+                consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                cooldown_until INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT,
+                latency_ms INTEGER NULL
+            );
+            CREATE TABLE canonical_categories (
+                id INTEGER PRIMARY KEY,
+                scope TEXT NOT NULL DEFAULT 'live' CHECK (scope IN ('live', 'vod', 'series')),
+                display_name TEXT NOT NULL,
+                normalized_key TEXT NOT NULL,
+                region_tag TEXT,
+                genre_key TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 100,
+                hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+                is_custom INTEGER NOT NULL DEFAULT 0 CHECK (is_custom IN (0, 1)),
+                UNIQUE (scope, normalized_key)
+            );
+            CREATE TABLE provider_categories (
+                id INTEGER PRIMARY KEY,
+                provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL DEFAULT 'live' CHECK (scope IN ('live', 'vod', 'series')),
+                raw_group TEXT NOT NULL,
+                normalized_key TEXT NOT NULL,
+                region_tag TEXT,
+                genre_key TEXT,
+                canonical_category_id INTEGER REFERENCES canonical_categories(id) ON DELETE SET NULL,
+                link_origin TEXT NOT NULL DEFAULT 'auto_exact' CHECK (link_origin IN ('auto_exact', 'auto_synonym', 'manual')),
+                hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1)),
+                UNIQUE (provider_id, scope, raw_group)
+            );",
+        )
+        .unwrap();
+
+        upsert_provider_sync(&conn, "pA", "Provider A", "stalker", "a").unwrap();
+        upsert_provider_sync(&conn, "pB", "Provider B", "xtream", "b").unwrap();
+
+        // Cross-provider canonical category (id=100) shared by both pA and pB.
+        conn.execute(
+            "INSERT INTO canonical_categories (id, scope, display_name, normalized_key)
+             VALUES (100, 'live', 'UK • Movies', 'uk:movies')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_categories (id, provider_id, scope, raw_group, normalized_key, canonical_category_id, link_origin)
+             VALUES (1, 'pA', 'live', 'UK | MOVIES', 'uk:movies', 100, 'auto_exact'),
+                    (2, 'pB', 'live', 'UK | MOVIES', 'uk:movies', 100, 'auto_exact')",
+            [],
+        )
+        .unwrap();
+
+        // Cross-provider canonical_channel mixing pA::1 and pB::2, pinned to pB::2.
+        conn.execute(
+            "INSERT INTO canonical_channels
+                (id, display_name, normalized_name, group_name, pinned_source_id, created_at, updated_at, override_category_id)
+             VALUES ('c-mixed', 'Sky Cinema', 'sky cinema', 'UK | MOVIES', 'pB::2', 1, 1, 100)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO provider_channels
+                (id, provider_id, remote_id, canonical_channel_id, raw_name, group_name, created_at, updated_at)
+             VALUES ('pA::1', 'pA', '1', 'c-mixed', 'Sky Cinema HD', 'UK | MOVIES', 1, 1),
+                    ('pB::2', 'pB', '2', 'c-mixed', 'Sky Cinema FHD', 'UK | MOVIES', 1, 1)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO probe_telemetry (provider_channel_id, status, width, height, fps, source)
+             VALUES ('pA::1', 'alive', 1280, 720, 50.0, 'mpv_passive'),
+                    ('pB::2', 'alive', 1920, 1080, 50.0, 'mpv_passive')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO match_candidates (id, provider_channel_id, canonical_channel_id, score, reason, status, created_at)
+             VALUES ('mc-cross', 'pB::2', 'c-mixed', 0.99, 'legacy_cross', 'accepted', 1)",
+            [],
+        )
+        .unwrap();
+
+        migrate_channel_provider_scope_schema(&conn).unwrap();
+        migrate_category_unifier_schema(&conn).unwrap();
+        // Run a second time to verify idempotency.
+        migrate_channel_provider_scope_schema(&conn).unwrap();
+        migrate_category_unifier_schema(&conn).unwrap();
+
+        // Zero foreign key violations.
+        verify_foreign_keys(&conn).unwrap();
+
+        // Mixed canonical_channel must now be split into 2 separate per-provider rows.
+        let canon_a: String = conn
+            .query_row("SELECT canonical_channel_id FROM provider_channels WHERE id = 'pA::1'", [], |r| r.get(0))
+            .unwrap();
+        let canon_b: String = conn
+            .query_row("SELECT canonical_channel_id FROM provider_channels WHERE id = 'pB::2'", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(canon_a, canon_b, "cross-provider feeds must be split");
+
+        let pin_a: Option<String> = conn
+            .query_row("SELECT pinned_source_id FROM canonical_channels WHERE id = ?1", params![canon_a], |r| r.get(0))
+            .unwrap();
+        let pin_b: Option<String> = conn
+            .query_row("SELECT pinned_source_id FROM canonical_channels WHERE id = ?1", params![canon_b], |r| r.get(0))
+            .unwrap();
+        assert!(pin_a.is_none(), "cross-provider pin pB::2 must be cleared from pA canonical");
+        assert_eq!(pin_b.as_deref(), Some("pB::2"), "same-provider pin pB::2 must be kept on pB canonical");
+
+        // All probe_telemetry rows must remain intact.
+        let tel_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM probe_telemetry", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(tel_count, 2);
+
+        // Cross-provider match_candidates must be deleted.
+        let mc_cross_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM match_candidates WHERE id = 'mc-cross'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mc_cross_count, 0);
+
+        // Cross-provider canonical_categories must be split into 2 per-provider rows.
+        let cat_a: i64 = conn
+            .query_row("SELECT canonical_category_id FROM provider_categories WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        let cat_b: i64 = conn
+            .query_row("SELECT canonical_category_id FROM provider_categories WHERE id = 2", [], |r| r.get(0))
+            .unwrap();
+        assert_ne!(cat_a, cat_b, "pA and pB UK | MOVIES must have separate canonical_categories");
+
+        let ov_a: Option<i64> = conn
+            .query_row("SELECT override_category_id FROM canonical_channels WHERE id = ?1", params![canon_a], |r| r.get(0))
+            .unwrap();
+        let ov_b: Option<i64> = conn
+            .query_row("SELECT override_category_id FROM canonical_channels WHERE id = ?1", params![canon_b], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ov_a, Some(cat_a));
+        assert_eq!(ov_b, Some(cat_b));
+
+        // Verify cross-provider override_category_id gets cleared if mismatched.
+        conn.execute(
+            "UPDATE canonical_channels SET override_category_id = ?1 WHERE id = ?2",
+            params![cat_b, canon_a],
+        )
+        .unwrap();
+        migrate_category_unifier_schema(&conn).unwrap();
+        let ov_a_after: Option<i64> = conn
+            .query_row("SELECT override_category_id FROM canonical_channels WHERE id = ?1", params![canon_a], |r| r.get(0))
+            .unwrap();
+        assert!(ov_a_after.is_none());
+    }
+
+    #[test]
+    fn categories_stay_separate_per_provider_and_reject_cross_provider_ops() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "pA", "Provider A", "stalker", "a").unwrap();
+        upsert_provider_sync(&conn, "pB", "Provider B", "xtream", "b").unwrap();
+
+        upsert_live_channels_sync(
+            &mut conn,
+            "pA",
+            &[(sample_channel("1", "UK: Sky Cinema"), "UK | MOVIES".to_string())],
+        )
+        .unwrap();
+        upsert_live_channels_sync(
+            &mut conn,
+            "pB",
+            &[(sample_channel("1", "UK: Sky Cinema"), "UK | MOVIES".to_string())],
+        )
+        .unwrap();
+
+        let cats_a = get_unified_categories_sync(&conn, "pA", "live", false).unwrap();
+        let cats_b = get_unified_categories_sync(&conn, "pB", "live", false).unwrap();
+        assert_eq!(cats_a.len(), 1);
+        assert_eq!(cats_b.len(), 1);
+        assert_ne!(cats_a[0].id, cats_b[0].id);
+        assert_eq!(cats_a[0].provider_id, "pA");
+        assert_eq!(cats_b[0].provider_id, "pB");
+
+        let raw_b = get_provider_categories_sync(&conn, "pB", "live").unwrap();
+        let err_merge = merge_categories_sync(&mut conn, &[raw_b[0].id], cats_a[0].id)
+            .expect_err("cross-provider merge_categories must fail");
+        assert!(err_merge.to_lowercase().contains("provider mismatch"));
+
+        let canon_a = canonical_channel_id_for("pA", "1");
+        let err_assign = assign_channel_category_sync(&conn, &canon_a, Some(cats_b[0].id))
+            .expect_err("cross-provider assign_channel_category must fail");
+        assert!(err_assign.to_lowercase().contains("provider mismatch"));
+
+        let pc_b = provider_channel_id_for("pB", "1");
+        let err_pin = pin_canonical_source_sync(&conn, &canon_a, Some(&pc_b))
+            .expect_err("cross-provider pin_source must fail");
+        assert!(err_pin.to_lowercase().contains("provider mismatch"));
+    }
+
+    #[test]
+    fn unmerge_all_categories_restores_one_to_one_and_clears_overrides() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "pA", "Provider A", "stalker", "a").unwrap();
+
+        upsert_live_channels_sync(
+            &mut conn,
+            "pA",
+            &[
+                (sample_channel("1", "Sky Cinema 1"), "UK | MOVIES 4K".to_string()),
+                (sample_channel("2", "Sky Cinema 2"), "UK: Films HD".to_string()),
+                (sample_channel("3", "BBC News"), "UK | NEWS".to_string()),
+            ],
+        )
+        .unwrap();
+
+        // Hide one raw group to confirm hidden flag is preserved.
+        conn.execute(
+            "UPDATE provider_categories SET hidden = 1 WHERE provider_id = 'pA' AND raw_group = 'UK | NEWS'",
+            [],
+        )
+        .unwrap();
+
+        // Override channel 1 into custom category.
+        let custom = create_custom_category_sync(&conn, "pA", "live", "Favorites Group").unwrap();
+        let canon_1 = canonical_channel_id_for("pA", "1");
+        assign_channel_category_sync(&conn, &canon_1, Some(custom.id)).unwrap();
+
+        let before = get_unified_categories_sync(&conn, "pA", "live", true).unwrap();
+        assert!(before.iter().any(|c| c.raw_group_count == 2));
+
+        let summary = unmerge_all_categories_sync(&mut conn, Some("pA"), Some("live")).unwrap();
+        assert_eq!(summary.affected_groups, 1);
+        assert_eq!(summary.affected_feeds, 3);
+        assert!(!summary.setting_enabled);
+
+        // Each raw group now has its own 1-to-1 canonical_category with raw_group as display_name.
+        let prov_cats = get_provider_categories_sync(&conn, "pA", "live").unwrap();
+        let distinct_canon_ids: HashSet<i64> = prov_cats
+            .iter()
+            .filter_map(|p| p.canonical_category_id)
+            .collect();
+        assert_eq!(distinct_canon_ids.len(), 3);
+        assert!(prov_cats.iter().all(|p| p.link_origin == "auto_exact"));
+        assert!(prov_cats.iter().any(|p| p.raw_group == "UK | NEWS" && p.hidden));
+
+        // Override reset to NULL.
+        let ov_after: Option<i64> = conn
+            .query_row(
+                "SELECT override_category_id FROM canonical_channels WHERE id = ?1",
+                params![canon_1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(ov_after.is_none());
+
+        // No orphaned non-custom merged categories remain.
+        let orphans: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM canonical_categories cc
+                 WHERE cc.provider_id = 'pA' AND cc.is_custom = 0
+                   AND NOT EXISTS (SELECT 1 FROM provider_categories p WHERE p.canonical_category_id = cc.id)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphans, 0);
+    }
+
+    #[test]
+    fn disabled_flags_prevent_auto_merge_and_auto_unify_and_keep_badges() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider 1", "stalker", "a1").unwrap();
+
+        let ch1 = sample_channel("10", "UK: Sky Cinema Greats 4K");
+        let ch2 = sample_channel("11", "UK: Sky Cinema Greats FHD");
+        upsert_live_channels_with_options_sync(
+            &mut conn,
+            "p1",
+            &[
+                (ch1.clone(), "UK | MOVIES 4K".to_string()),
+                (ch2.clone(), "UK: Films HD".to_string()),
+            ],
+            false,
+            false,
+        )
+        .unwrap();
+
+        // No auto-merging occurred: 2 separate canonical channels.
+        let canon_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM canonical_channels WHERE provider_id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(canon_count, 2);
+
+        // No auto-unification occurred: 0 provider_categories created.
+        let cat_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM provider_categories WHERE provider_id = 'p1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(cat_count, 0);
+
+        // Passive telemetry badge is still enriched when returning unmerged rows.
+        record_mpv_passive_telemetry_sync(
+            &conn,
+            &PassiveProbeSnapshot {
+                provider_id: "p1".into(),
+                remote_id: "10".into(),
+                width: 1920,
+                height: Some(1080),
+                fps: Some(50.0),
+                video_codec: Some("h264".into()),
+                audio_codec: Some("aac".into()),
+                bitrate_bps: None,
+            },
+        )
+        .unwrap();
+
+        let unmerged = enrich_unmerged_channels_sync(&conn, "p1", &[ch1, ch2]).unwrap();
+        assert_eq!(unmerged.len(), 2);
+        assert_eq!(unmerged[0].feed_count, 1);
+        assert_eq!(unmerged[0].best_resolution_label.as_deref(), Some("1080P50"));
+        assert_eq!(unmerged[1].feed_count, 1);
     }
 }

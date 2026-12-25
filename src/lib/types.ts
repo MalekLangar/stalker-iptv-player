@@ -56,6 +56,19 @@ export interface AppSettings {
   auto_refresh_epg_secs: number;
   proxy_vlc_streams: boolean;
   recordings_dir?: string | null;
+  channel_merging_enabled?: boolean;
+  category_unification_enabled?: boolean;
+}
+
+export interface GroupingSettings {
+  channel_merging_enabled: boolean;
+  category_unification_enabled: boolean;
+}
+
+export interface UnmergeSummary {
+  affected_groups: number;
+  affected_feeds: number;
+  setting_enabled: boolean;
 }
 
 export interface RecordingEntry {
@@ -529,4 +542,37 @@ export interface FailoverSwitchedPayload {
   same_provider: boolean;
   delay_applied_ms: number;
   reason: string;
+}
+
+export type CategoryScope = 'live' | 'vod' | 'series';
+
+export type CategoryViewMode = 'unified' | 'provider';
+
+export interface UnifiedCategorySummary {
+  id: number;
+  provider_id: string;
+  scope: CategoryScope;
+  display_name: string;
+  normalized_key: string;
+  region_tag: string | null;
+  genre_key: string | null;
+  sort_order: number;
+  hidden: boolean;
+  is_custom: boolean;
+  canonical_channel_count: number;
+  raw_group_count: number;
+}
+
+export interface ProviderCategoryRow {
+  id: number;
+  provider_id: string;
+  scope: CategoryScope;
+  raw_group: string;
+  normalized_key: string;
+  region_tag: string | null;
+  genre_key: string | null;
+  canonical_category_id: number | null;
+  canonical_display_name: string | null;
+  link_origin: string;
+  hidden: boolean;
 }

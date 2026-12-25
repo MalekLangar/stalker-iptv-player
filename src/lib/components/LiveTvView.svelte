@@ -34,8 +34,10 @@
     trackThumbnailUrl,
   } from '../api';
   import type {
+    AppSettings,
     CategoryItem,
     CategoryPref,
+    CategoryViewMode,
     ChannelEpgSummary,
     ChannelFeedDto,
     ChannelItem,
@@ -46,17 +48,36 @@
     PortalProfile,
     RecordingEntry,
     SmartCollection,
+    UnifiedCategorySummary,
+    UnmergeSummary,
   } from '../types';
   import VirtualList from './VirtualList.svelte';
   import MiniPlayer from './MiniPlayer.svelte';
   import CategoryManagerModal from './CategoryManagerModal.svelte';
+  import UnifiedCategoryManagerModal from './UnifiedCategoryManagerModal.svelte';
   import DuplicateReviewModal from './DuplicateReviewModal.svelte';
   import PinModal from './PinModal.svelte';
 
+  const CATEGORY_MODE_STORAGE_KEY = 'stalkerpulse.categoryViewMode';
+
+  function readInitialCategoryMode(): CategoryViewMode {
+    try {
+      return localStorage.getItem(CATEGORY_MODE_STORAGE_KEY) === 'unified'
+        ? 'unified'
+        : 'provider';
+    } catch {
+      return 'provider';
+    }
+  }
+
   interface Props {
     portal: PortalProfile;
+    portals?: PortalProfile[];
     favorites: FavoriteItem[];
     defaultToVlc: boolean;
+    channelMergingEnabled?: boolean;
+    categoryUnificationEnabled?: boolean;
+    onSettingsUpdated?: (s: AppSettings) => void;
     onToggleFavorite: (item: FavoriteItem) => void;
     onOffsetUpdated: (newMinutes: number) => void;
     onNotify: (msg: string, isError?: boolean) => void;
@@ -64,12 +85,26 @@
 
   let {
     portal,
+    portals,
     favorites,
     defaultToVlc: _defaultToVlc,
+    channelMergingEnabled = true,
+    categoryUnificationEnabled = true,
+    onSettingsUpdated,
     onToggleFavorite,
     onOffsetUpdated,
     onNotify,
   }: Props = $props();
+
+  let categoryViewMode: CategoryViewMode = $state(readInitialCategoryMode());
+  let skipNextDupCloseReload = false;
+  let unifiedCategories: UnifiedCategorySummary[] = $state([]);
+  let selectedUnifiedCategoryId: number | null = $state(null);
+  let unifiedCatManagerOpen = $state(false);
+  let loadingUnifiedCategories = $state(false);
+  let loadingCategories = $state(false);
+  let categoryError: string | null = $state(null);
+  let modeRequestId = 0;
 
   let categories: CategoryItem[] = $state([]);
   let categoryPrefs: CategoryPref[] = $state([]);
@@ -138,10 +173,19 @@
   let visibleCategories = $derived(applyCategoryPrefsFrontend(categories, categoryPrefs));
 
   let filteredCategories = $derived(
-    visibleCategories.filter((c) =>
-      c.title.toLowerCase().includes(categoryFilter.trim().toLowerCase())
+    visibleCategories.filter((c) => {
+      if (c.id !== '*' && c.count !== null && c.count === 0) return false;
+      return c.title.toLowerCase().includes(categoryFilter.trim().toLowerCase());
+    })
+  );
+
+  let filteredUnifiedCategories = $derived(
+    unifiedCategories.filter((c) =>
+      c.display_name.toLowerCase().includes(categoryFilter.trim().toLowerCase())
     )
   );
+
+  let allPortals = $derived(portals && portals.length > 0 ? portals : [portal]);
 
   function canonicalIdFor(ch: ChannelItem | null | undefined): string {
     if (!ch) return '';
@@ -153,13 +197,13 @@
   }
 
   function formatPlayerHeader(canonName: string, feeds: ChannelFeedDto[], activePcId: string | null): string {
-    if (feeds.length >= 2) {
+    if (channelMergingEnabled && feeds.length >= 2) {
       const idx = Math.max(0, feeds.findIndex((f) => f.provider_channel_id === activePcId));
       const f = feeds[idx];
       const num = f.display_number || f.remote_id;
       return `${canonName} • Feed ${idx + 1}/${feeds.length} (#${num})`;
     }
-    const f = feeds[0];
+    const f = feeds.find((item) => item.provider_channel_id === activePcId) ?? feeds[0];
     if (f) {
       const num = f.display_number || f.remote_id;
       return `${num ? `${num} - ` : ''}${canonName}`;
@@ -199,6 +243,15 @@
     untrack(() => {
       initLiveTv();
     });
+  });
+
+  // If Category Unification is turned off while in Unified mode, pause cleanly onto By Provider.
+  $effect(() => {
+    if (!categoryUnificationEnabled && categoryViewMode === 'unified') {
+      untrack(() => {
+        void forceProviderMode();
+      });
+    }
   });
 
   void listen<ChannelTelemetry>('catalog://telemetry-updated', (event) => {
@@ -289,7 +342,16 @@
     if (!trimmed) {
       if (debouncedSearch !== '') {
         debouncedSearch = '';
-        resetAndLoad(selectedCategoryId, '');
+        if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
+          const activeCat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
+          if (activeCat) {
+            void selectUnifiedCategory(activeCat);
+          } else {
+            resetListState();
+          }
+        } else {
+          resetAndLoad(selectedCategoryId, '');
+        }
       }
       return;
     }
@@ -309,7 +371,16 @@
     channelSearch = '';
     if (debouncedSearch !== '') {
       debouncedSearch = '';
-      resetAndLoad(selectedCategoryId, '');
+      if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
+        const activeCat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
+        if (activeCat) {
+          void selectUnifiedCategory(activeCat);
+        } else {
+          resetListState();
+        }
+      } else {
+        resetAndLoad(selectedCategoryId, '');
+      }
     }
   }
 
@@ -322,8 +393,16 @@
       searchTimer = null;
     }
     selectedCategoryId = '*';
+    selectedUnifiedCategoryId = null;
+    unifiedCategories = [];
+    categoryError = null;
     channelSearch = '';
     debouncedSearch = '';
+    const useUnified = categoryUnificationEnabled && categoryViewMode === 'unified';
+    if (!categoryUnificationEnabled && categoryViewMode === 'unified') {
+      categoryViewMode = 'provider';
+    }
+    const modeSeq = ++modeRequestId;
     const seq = ++requestId;
     resetListState();
 
@@ -342,14 +421,310 @@
           if (seq === requestId) smartCollections = cols;
         }).catch(() => {}),
         api.listMatchCandidates({ statusFilter: 'pending', limit: 200 }).then((cands) => {
-          if (seq === requestId) pendingDupCount = cands.length;
+          if (seq === requestId) {
+            pendingDupCount = cands.filter((c) => c.source_provider_id === portal.id).length;
+          }
         }).catch(() => {}),
-        fetchLivePage(1, true, seq, '*', ''),
+        useUnified
+          ? loadUnifiedCategories(true, modeSeq)
+          : fetchLivePage(1, true, seq, '*', ''),
       ]);
     } catch (err) {
       if (seq === requestId) {
-        onNotify(String(err), true);
+        const msg = String(err);
+        categoryError = msg;
+        onNotify(msg, true);
       }
+    }
+  }
+
+  async function loadUnifiedCategories(
+    loadSelectedChannels = false,
+    expectedModeSeq = ++modeRequestId
+  ) {
+    loadingUnifiedCategories = true;
+    categoryError = null;
+    try {
+      const cats = await api.listUnifiedCategories(portal.id, 'live', false);
+      if (expectedModeSeq !== modeRequestId || categoryViewMode !== 'unified') {
+        return;
+      }
+      unifiedCategories = cats;
+      if (loadSelectedChannels) {
+        const current = cats.find((c) => c.id === selectedUnifiedCategoryId) ?? cats[0] ?? null;
+        if (current) {
+          await selectUnifiedCategory(current, expectedModeSeq);
+        } else {
+          selectedUnifiedCategoryId = null;
+          resetListState();
+        }
+      } else if (
+        selectedUnifiedCategoryId !== null &&
+        !cats.some((c) => c.id === selectedUnifiedCategoryId)
+      ) {
+        selectedUnifiedCategoryId = null;
+        if (!favoritesOnly && !activeSmartCollectionId) {
+          resetListState();
+        }
+      }
+    } catch (err) {
+      if (expectedModeSeq === modeRequestId) {
+        const msg = String(err);
+        categoryError = msg;
+        onNotify(`Failed to load unified categories: ${msg}`, true);
+      }
+    } finally {
+      if (expectedModeSeq === modeRequestId) {
+        loadingUnifiedCategories = false;
+      }
+    }
+  }
+
+  async function loadRawProviderCategories(expectedModeSeq: number) {
+    loadingCategories = true;
+    categoryError = null;
+    try {
+      const [cats, prefs] = await Promise.all([
+        api.getLiveCategories(),
+        api.getCategoryPrefs(portal.id, 'live'),
+      ]);
+      if (expectedModeSeq !== modeRequestId || categoryViewMode !== 'provider') {
+        return null;
+      }
+      categories = cats;
+      categoryPrefs = prefs;
+      return cats;
+    } catch (err) {
+      if (expectedModeSeq === modeRequestId) {
+        const msg = String(err);
+        categoryError = msg;
+        onNotify(`Failed to load provider categories: ${msg}`, true);
+      }
+      return null;
+    } finally {
+      if (expectedModeSeq === modeRequestId) {
+        loadingCategories = false;
+      }
+    }
+  }
+
+  async function forceProviderMode() {
+    categoryViewMode = 'provider';
+    categoryError = null;
+    loadingUnifiedCategories = false;
+    selectedUnifiedCategoryId = null;
+    unifiedCategories = [];
+    const modeSeq = ++modeRequestId;
+    ++requestId;
+    api.cancelCatalogRequests('live').catch(() => {});
+    favoritesOnly = false;
+    activeSmartCollectionId = null;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    channelSearch = '';
+    debouncedSearch = '';
+    categoryFilter = '';
+    resetListState();
+    const cats = await loadRawProviderCategories(modeSeq);
+    if (modeSeq !== modeRequestId || categoryViewMode !== 'provider') return;
+    const nextRawCat =
+      cats && cats.some((c) => c.id === '*')
+        ? '*'
+        : cats?.[0]?.id ?? '*';
+    selectedCategoryId = nextRawCat;
+    await resetAndLoad(nextRawCat, '');
+  }
+
+  async function setCategoryViewMode(mode: CategoryViewMode) {
+    if (mode === 'unified' && !categoryUnificationEnabled) {
+      return;
+    }
+    if (categoryViewMode === mode) return;
+    categoryViewMode = mode;
+    categoryError = null;
+    try {
+      localStorage.setItem(CATEGORY_MODE_STORAGE_KEY, mode);
+    } catch {}
+
+    const modeSeq = ++modeRequestId;
+    // Invalidate any in-flight channel/category requests from the previous mode immediately.
+    ++requestId;
+    api.cancelCatalogRequests('live').catch(() => {});
+
+    favoritesOnly = false;
+    activeSmartCollectionId = null;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    channelSearch = '';
+    debouncedSearch = '';
+    categoryFilter = '';
+    resetListState();
+
+    if (mode === 'unified') {
+      loadingCategories = false;
+      selectedCategoryId = '*';
+      await loadUnifiedCategories(true, modeSeq);
+    } else {
+      loadingUnifiedCategories = false;
+      selectedUnifiedCategoryId = null;
+      const cats = await loadRawProviderCategories(modeSeq);
+      if (modeSeq !== modeRequestId || categoryViewMode !== 'provider') return;
+      const nextRawCat =
+        cats && cats.some((c) => c.id === '*')
+          ? '*'
+          : cats?.[0]?.id ?? '*';
+      selectedCategoryId = nextRawCat;
+      await resetAndLoad(nextRawCat, '');
+    }
+  }
+
+  async function handleToggleCategoryUnification(enabled: boolean) {
+    const updated = await api.setGroupingSettings({ categoryUnificationEnabled: enabled });
+    const full = await api.getPersistedState().catch(() => null);
+    if (full) {
+      onSettingsUpdated?.({
+        ...full.settings,
+        channel_merging_enabled: updated.channel_merging_enabled,
+        category_unification_enabled: updated.category_unification_enabled,
+      });
+    }
+    onNotify(
+      enabled
+        ? 'Category Unification enabled'
+        : 'Category Unification paused — using raw categories (saved merges kept)'
+    );
+    if (!enabled) {
+      await forceProviderMode();
+    } else {
+      await setCategoryViewMode('unified');
+    }
+  }
+
+  async function handleToggleChannelMerging(enabled: boolean) {
+    const updated = await api.setGroupingSettings({ channelMergingEnabled: enabled });
+    const full = await api.getPersistedState().catch(() => null);
+    if (full) {
+      onSettingsUpdated?.({
+        ...full.settings,
+        channel_merging_enabled: updated.channel_merging_enabled,
+        category_unification_enabled: updated.category_unification_enabled,
+      });
+    }
+    onNotify(
+      enabled
+        ? 'Channel Merging enabled'
+        : 'Channel Merging paused — showing 1 row per channel (saved merges kept)'
+    );
+    if (activeLiveChannel) {
+      miniPlayerTitle = formatPlayerHeader(
+        activeCanonicalName || activeLiveChannel.name,
+        enabled ? activeFeeds : [],
+        activeFeedProviderChannelId
+      );
+    }
+    if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
+      const cat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
+      if (cat) await selectUnifiedCategory(cat);
+    } else if (!favoritesOnly && !activeSmartCollectionId) {
+      await resetAndLoad(selectedCategoryId, debouncedSearch);
+    }
+  }
+
+  async function handleUnmergeAllChannels(_summary: UnmergeSummary) {
+    skipNextDupCloseReload = true;
+    const full = await api.getPersistedState().catch(() => null);
+    if (full) {
+      onSettingsUpdated?.({
+        ...full.settings,
+        channel_merging_enabled: false,
+      });
+    }
+    pendingDupCount = 0;
+
+    // Update currently playing channel header & hide Feed switcher WITHOUT stopping playback.
+    if (activeLiveChannel) {
+      const currentFeed = activeFeeds.find((f) => f.provider_channel_id === activeFeedProviderChannelId);
+      const displayNum = currentFeed?.display_number || activeLiveChannel.number || activeLiveChannel.id;
+      const cleanName = currentFeed?.raw_name || activeCanonicalName || activeLiveChannel.name;
+      activeFeeds = [];
+      activeCanonicalName = cleanName;
+      miniPlayerTitle = displayNum ? `${displayNum} - ${cleanName}` : cleanName;
+    }
+
+    if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
+      const cat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
+      if (cat) await selectUnifiedCategory(cat);
+    } else if (!favoritesOnly && !activeSmartCollectionId) {
+      await resetAndLoad(selectedCategoryId, debouncedSearch);
+    }
+  }
+
+  async function handleUnmergeAllCategories(_summary: UnmergeSummary) {
+    const full = await api.getPersistedState().catch(() => null);
+    if (full) {
+      onSettingsUpdated?.({
+        ...full.settings,
+        category_unification_enabled: false,
+      });
+    }
+    await forceProviderMode();
+  }
+
+  async function selectUnifiedCategory(
+    cat: UnifiedCategorySummary,
+    expectedModeSeq = modeRequestId
+  ) {
+    if (expectedModeSeq !== modeRequestId || categoryViewMode !== 'unified') {
+      return;
+    }
+    favoritesOnly = false;
+    activeSmartCollectionId = null;
+    categoryError = null;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    selectedUnifiedCategoryId = cat.id;
+    channelSearch = '';
+    debouncedSearch = '';
+    const seq = ++requestId;
+    resetListState();
+    loadingPage = true;
+    try {
+      const rows = await api.listUnifiedCategoryChannels(cat.id);
+      if (
+        seq !== requestId ||
+        expectedModeSeq !== modeRequestId ||
+        categoryViewMode !== 'unified'
+      ) {
+        return;
+      }
+      const nextSlots: Record<number, ChannelItem> = {};
+      rows.forEach((ch, idx) => {
+        nextSlots[idx] = ch;
+      });
+      channelSlots = nextSlots;
+      loadedCount = rows.length;
+      totalChannels = rows.length;
+      hasMore = false;
+      virtualListRef?.scrollToTop();
+      if (rows.length > 0 && !selectedChannel) {
+        selectChannel(rows[0]);
+      }
+      void refreshTelemetryForIds(rows.map((item) => item.id));
+      scheduleVisibleEpg(0, Math.min(rows.length, 10));
+    } catch (err) {
+      if (seq === requestId && expectedModeSeq === modeRequestId) {
+        const msg = String(err);
+        categoryError = msg;
+        onNotify(`Failed to load channels for "${cat.display_name}": ${msg}`, true);
+      }
+    } finally {
+      if (seq === requestId) loadingPage = false;
     }
   }
 
@@ -361,6 +736,7 @@
     totalChannels = 0;
     currentPage = 0;
     hasMore = true;
+    loadingPage = false;
   }
 
   async function resetAndLoad(catId: string, query: string) {
@@ -1018,6 +1394,40 @@
     style="contain: content;"
   >
     <div class="shrink-0 border-b border-surface-700/70 p-3 space-y-2">
+      {#if categoryUnificationEnabled}
+        <div class="grid grid-cols-2 rounded-lg border border-surface-700 bg-surface-950 p-0.5">
+          <button
+            type="button"
+            onclick={() => setCategoryViewMode('unified')}
+            class="rounded-md px-2 py-1 text-[11px] font-semibold transition-colors {categoryViewMode === 'unified'
+              ? 'bg-accent-500/20 text-accent-300'
+              : 'text-slate-400 hover:text-slate-200'}"
+          >
+            Unified
+          </button>
+          <button
+            type="button"
+            onclick={() => setCategoryViewMode('provider')}
+            class="rounded-md px-2 py-1 text-[11px] font-semibold transition-colors {categoryViewMode === 'provider'
+              ? 'bg-accent-500/20 text-accent-300'
+              : 'text-slate-400 hover:text-slate-200'}"
+          >
+            By Provider
+          </button>
+        </div>
+      {:else}
+        <div class="flex items-center justify-between gap-2 rounded-lg border border-surface-800 bg-surface-950/70 px-2.5 py-1.5 text-[10px]">
+          <span class="font-medium text-slate-400">By Provider · Unification off</span>
+          <button
+            type="button"
+            onclick={() => handleToggleCategoryUnification(true)}
+            class="font-semibold text-accent-400 hover:text-accent-300"
+          >
+            Enable
+          </button>
+        </div>
+      {/if}
+
       <div class="flex items-center gap-1.5">
         <div class="relative flex-1">
           <Search class="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-slate-500" />
@@ -1030,7 +1440,13 @@
         </div>
         <button
           type="button"
-          onclick={() => (catManagerOpen = true)}
+          onclick={() => {
+            if (categoryViewMode === 'unified') {
+              unifiedCatManagerOpen = true;
+            } else {
+              catManagerOpen = true;
+            }
+          }}
           title="Manage Categories"
           class="rounded-lg border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:text-white"
         >
@@ -1043,7 +1459,7 @@
           class="relative rounded-lg border border-surface-700 bg-surface-850 p-1.5 text-slate-400 hover:border-accent-500/50 hover:text-white"
         >
           <GitMerge class="h-3.5 w-3.5" />
-          {#if pendingDupCount > 0}
+          {#if channelMergingEnabled && pendingDupCount > 0}
             <span
               class="absolute -right-1.5 -top-1.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-amber-500 px-1 font-mono text-[9px] font-bold text-surface-950"
             >
@@ -1109,30 +1525,75 @@
     </div>
 
     <div class="flex-1 h-full min-h-0 overflow-y-auto overscroll-contain p-2 space-y-0.5">
-      {#each filteredCategories as cat (cat.id)}
-        {@const active = !favoritesOnly && !activeSmartCollectionId && !debouncedSearch && cat.id === selectedCategoryId}
-        {@const locked = isCategoryPinProtected(cat, categoryPrefs, pinEnabled) && !pinUnlocked}
-        <button
-          onclick={() => selectCategory(cat.id)}
-          class="flex h-[40px] w-full shrink-0 items-center justify-between rounded-lg px-2.5 text-left text-xs {active
-            ? 'bg-accent-500/20 font-semibold text-accent-300'
-            : 'text-slate-300 hover:bg-surface-800'}"
-        >
-          <span class="flex min-w-0 items-center gap-1.5 pr-2">
-            {#if locked}
-              <Lock class="h-3 w-3 shrink-0 text-amber-400" />
-            {/if}
-            <span class="truncate">{cat.title}</span>
-          </span>
-          {#if cat.count !== null}
-            <span
-              class="shrink-0 rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+      {#if categoryError}
+        <div class="mx-1 my-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-2.5 py-2 text-[11px] text-rose-200">
+          {categoryError}
+        </div>
+      {/if}
+      {#if categoryViewMode === 'unified'}
+        {#if loadingUnifiedCategories && unifiedCategories.length === 0}
+          <div class="px-2.5 py-6 text-center text-[11px] text-slate-500">
+            Loading unified categories...
+          </div>
+        {:else if filteredUnifiedCategories.length === 0}
+          <div class="px-2.5 py-6 text-center text-[11px] text-slate-500">
+            No unified categories found.
+          </div>
+        {:else}
+          {#each filteredUnifiedCategories as cat (cat.id)}
+            {@const active = !favoritesOnly && !activeSmartCollectionId && !debouncedSearch && cat.id === selectedUnifiedCategoryId}
+            <button
+              onclick={() => selectUnifiedCategory(cat)}
+              class="flex h-[40px] w-full shrink-0 items-center justify-between gap-1.5 rounded-lg px-2.5 text-left text-xs {active
+                ? 'bg-accent-500/20 font-semibold text-accent-300'
+                : 'text-slate-300 hover:bg-surface-800'}"
             >
-              {cat.count}
+              <span class="min-w-0 flex-1 truncate">{cat.display_name}</span>
+              <span class="flex shrink-0 items-center gap-1">
+                {#if cat.raw_group_count > 1}
+                  <span class="rounded bg-surface-800/90 px-1.5 py-0.5 text-[10px] font-medium text-slate-400">
+                    {cat.raw_group_count} groups
+                  </span>
+                {/if}
+                <span
+                  class="rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+                >
+                  {cat.canonical_channel_count}
+                </span>
+              </span>
+            </button>
+          {/each}
+        {/if}
+      {:else if loadingCategories && filteredCategories.length === 0}
+        <div class="px-2.5 py-6 text-center text-[11px] text-slate-500">
+          Loading provider categories...
+        </div>
+      {:else}
+        {#each filteredCategories as cat (cat.id)}
+          {@const active = !favoritesOnly && !activeSmartCollectionId && !debouncedSearch && cat.id === selectedCategoryId}
+          {@const locked = isCategoryPinProtected(cat, categoryPrefs, pinEnabled) && !pinUnlocked}
+          <button
+            onclick={() => selectCategory(cat.id)}
+            class="flex h-[40px] w-full shrink-0 items-center justify-between rounded-lg px-2.5 text-left text-xs {active
+              ? 'bg-accent-500/20 font-semibold text-accent-300'
+              : 'text-slate-300 hover:bg-surface-800'}"
+          >
+            <span class="flex min-w-0 items-center gap-1.5 pr-2">
+              {#if locked}
+                <Lock class="h-3 w-3 shrink-0 text-amber-400" />
+              {/if}
+              <span class="truncate">{cat.title}</span>
             </span>
-          {/if}
-        </button>
-      {/each}
+            {#if cat.count !== null}
+              <span
+                class="shrink-0 rounded bg-surface-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400"
+              >
+                {cat.count}
+              </span>
+            {/if}
+          </button>
+        {/each}
+      {/if}
     </div>
   </div>
 
@@ -1240,7 +1701,7 @@
                       {resBadge.label}
                     </span>
                   {/if}
-                  {#if feedCount > 1}
+                  {#if channelMergingEnabled && feedCount > 1}
                     <span
                       class="shrink-0 rounded bg-accent-500/15 px-1.5 py-0.5 font-mono text-[9px] font-semibold uppercase text-accent-300"
                     >
@@ -1350,7 +1811,7 @@
           backupUrls={miniPlayerBackupUrls}
           isLive={true}
           title={miniPlayerTitle}
-          feeds={activeFeeds}
+          feeds={channelMergingEnabled ? activeFeeds : []}
           activeFeedId={activeFeedProviderChannelId}
           {switchingFeed}
           onSelectFeed={handleSelectFeed}
@@ -1473,7 +1934,7 @@
                     {detailResBadge.label}
                   </span>
                 {/if}
-                {#if detailFeedCount > 1}
+                {#if channelMergingEnabled && detailFeedCount > 1}
                   <span
                     class="rounded bg-accent-500/15 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-accent-300"
                   >
@@ -1645,10 +2106,34 @@
   onSaved={(next) => (categoryPrefs = next)}
 />
 
+<UnifiedCategoryManagerModal
+  open={unifiedCatManagerOpen}
+  providerId={portal.id}
+  scope="live"
+  portals={allPortals}
+  {categoryUnificationEnabled}
+  onToggleCategoryUnification={handleToggleCategoryUnification}
+  onUnmergeAll={handleUnmergeAllCategories}
+  onClose={() => (unifiedCatManagerOpen = false)}
+  onChanged={() => {
+    void loadUnifiedCategories(categoryViewMode === 'unified' && !favoritesOnly && !activeSmartCollectionId);
+  }}
+  {onNotify}
+/>
+
 <DuplicateReviewModal
   open={dupReviewOpen}
+  providerId={portal.id}
+  providerName={portal.name}
+  {channelMergingEnabled}
+  onToggleChannelMerging={handleToggleChannelMerging}
+  onUnmergeAll={handleUnmergeAllChannels}
   onClose={() => {
     dupReviewOpen = false;
+    if (skipNextDupCloseReload) {
+      skipNextDupCloseReload = false;
+      return;
+    }
     if (activeSmartCollectionId) {
       const col = smartCollections.find((c) => c.id === activeSmartCollectionId);
       if (col) {
@@ -1656,7 +2141,11 @@
         void selectSmartCollection(col);
       }
     } else if (!favoritesOnly) {
-      void resetAndLoad(selectedCategoryId, debouncedSearch);
+      if (categoryViewMode === 'unified') {
+        void loadUnifiedCategories(true);
+      } else {
+        void resetAndLoad(selectedCategoryId, debouncedSearch);
+      }
     }
   }}
   {onNotify}

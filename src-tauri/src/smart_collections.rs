@@ -833,17 +833,16 @@ mod tests {
         rt.block_on(async {
             db.with_conn(|conn| {
                 upsert_provider_sync(conn, "p1", "P1", "stalker", "a1")?;
-                upsert_provider_sync(conn, "p2", "P2", "xtream", "a2")?;
                 conn.execute(
-                    "INSERT INTO canonical_channels (id, display_name, normalized_name, pinned_source_id, created_at, updated_at)
-                     VALUES ('c-shared', 'ESPN', 'espn', NULL, 1, 1)",
+                    "INSERT INTO canonical_channels (id, provider_id, display_name, normalized_name, pinned_source_id, created_at, updated_at)
+                     VALUES ('c-shared', 'p1', 'ESPN', 'espn', NULL, 1, 1)",
                     [],
                 )
                 .map_err(|e| e.to_string())?;
                 conn.execute(
                     "INSERT INTO provider_channels (id, provider_id, remote_id, canonical_channel_id, raw_name, created_at, updated_at)
                      VALUES ('p1::1', 'p1', '1', 'c-shared', 'ESPN HD', 1, 1),
-                            ('p2::9', 'p2', '9', 'c-shared', 'ESPN FHD', 1, 1)",
+                            ('p1::9', 'p1', '9', 'c-shared', 'ESPN FHD', 1, 1)",
                     [],
                 )
                 .map_err(|e| e.to_string())?;

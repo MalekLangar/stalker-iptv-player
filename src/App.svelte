@@ -33,6 +33,8 @@
       vlc_custom_path: null,
       auto_refresh_epg_secs: 300,
       proxy_vlc_streams: true,
+      channel_merging_enabled: true,
+      category_unification_enabled: true,
     },
     favorites: [],
     history: [],
@@ -259,8 +261,12 @@
     {:else if activeTab === 'live'}
       <LiveTvView
         portal={activePortal}
+        portals={store.portals}
         favorites={store.favorites}
         defaultToVlc={store.settings.default_to_vlc}
+        channelMergingEnabled={store.settings.channel_merging_enabled ?? true}
+        categoryUnificationEnabled={store.settings.category_unification_enabled ?? true}
+        onSettingsUpdated={handleSettingsUpdated}
         onToggleFavorite={handleToggleFavorite}
         onOffsetUpdated={handleOffsetUpdated}
         onNotify={notify}

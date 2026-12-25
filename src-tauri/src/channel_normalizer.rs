@@ -22,10 +22,10 @@ pub struct NormalizedChannel {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct TagRule {
-    tag: &'static str,
-    lang: &'static str,
-    region: Option<&'static str>,
+pub(crate) struct TagRule {
+    pub(crate) tag: &'static str,
+    pub(crate) lang: &'static str,
+    pub(crate) region: Option<&'static str>,
 }
 
 /// Ordered longest/most-specific first where ambiguity could arise.
@@ -165,7 +165,7 @@ const BACKUP_TOKENS: &[&str] = &[
     "backup", "bk", "bkp", "bak", "bck", "fallback", "mirror", "alt", "secondary",
 ];
 
-fn leading_delim_tag_re() -> &'static Regex {
+pub(crate) fn leading_delim_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // Matches: "[TN] ...", "(FR) ...", "TN | ...", "AR: ...", "UK - ...", "BE/..."
@@ -176,7 +176,7 @@ fn leading_delim_tag_re() -> &'static Regex {
     })
 }
 
-fn leading_word_tag_re() -> &'static Regex {
+pub(crate) fn leading_word_tag_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         // Fallback for raw_group like "TN Sports", "FR Cinema", "AR General"
@@ -195,7 +195,7 @@ fn timeshift_re() -> &'static Regex {
     })
 }
 
-fn codec_dot_re() -> &'static Regex {
+pub(crate) fn codec_dot_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r"\bh\.26([45])\b").expect("valid codec dot regex"))
 }
@@ -210,7 +210,13 @@ fn res_token_re() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^(2160|1080|720|576|480)[pi]?\d{0,2}$").expect("valid res regex"))
 }
 
-fn lookup_tag(candidate: &str) -> Option<TagRule> {
+pub(crate) fn is_noise_token(token: &str) -> bool {
+    NOISE_TOKENS.contains(&token)
+        || fps_token_re().is_match(token)
+        || res_token_re().is_match(token)
+}
+
+pub(crate) fn lookup_tag(candidate: &str) -> Option<TagRule> {
     let trimmed = candidate.trim();
     LEADING_REGION_LANG_TAGS
         .iter()
