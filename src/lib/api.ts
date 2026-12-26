@@ -13,6 +13,13 @@ import type {
   ConnectionDiagnostic,
   DownloadEnqueueRequest,
   DownloadItem,
+  EpgChannelSearchHit,
+  EpgGridParams,
+  EpgGridResponse,
+  EpgImportStats,
+  EpgProgramDetail,
+  EpgSourceDto,
+  EpgSourceType,
   EpisodeItem,
   FailoverSwitchedPayload,
   FavoriteItem,
@@ -678,6 +685,85 @@ export const api = {
     invoke<UnmergeSummary>('unmerge_all_categories', {
       providerId: providerId ?? null,
       scope: scope ?? null,
+    }),
+
+  listEpgSources: () => invoke<EpgSourceDto[]>('list_epg_sources'),
+
+  addEpgSource: (params: {
+    name: string;
+    sourceType: EpgSourceType;
+    location: string;
+    priority?: number;
+    tzOffsetMin?: number;
+  }) =>
+    invoke<EpgSourceDto>('add_epg_source', {
+      name: params.name,
+      sourceType: params.sourceType,
+      location: params.location,
+      priority: params.priority ?? 100,
+      tzOffsetMin: params.tzOffsetMin ?? 0,
+    }),
+
+  updateEpgSource: (params: {
+    id: string;
+    name?: string | null;
+    location?: string | null;
+    enabled?: boolean | null;
+    priority?: number | null;
+    tzOffsetMin?: number | null;
+  }) =>
+    invoke<EpgSourceDto>('update_epg_source', {
+      id: params.id,
+      name: params.name ?? null,
+      location: params.location ?? null,
+      enabled: params.enabled ?? null,
+      priority: params.priority ?? null,
+      tzOffsetMin: params.tzOffsetMin ?? null,
+    }),
+
+  deleteEpgSource: (id: string) => invoke<boolean>('delete_epg_source', { id }),
+
+  refreshEpgSource: (id: string) =>
+    invoke<EpgImportStats>('refresh_epg_source', { id }),
+
+  refreshAllEpgSources: () => invoke<EpgImportStats[]>('refresh_all_epg_sources'),
+
+  searchEpgChannels: (query: string, sourceIdOpt?: string | null, limit = 50) =>
+    invoke<EpgChannelSearchHit[]>('search_epg_channels', {
+      query,
+      sourceIdOpt: sourceIdOpt ?? null,
+      limit,
+    }),
+
+  setChannelEpgOverride: (
+    providerId: string,
+    channelKey: string,
+    sourceId: string,
+    xmltvId: string
+  ) =>
+    invoke<void>('set_channel_epg_override', {
+      providerId,
+      channelKey,
+      sourceId,
+      xmltvId,
+    }),
+
+  clearChannelEpgOverride: (providerId: string, channelKey: string) =>
+    invoke<boolean>('clear_channel_epg_override', {
+      providerId,
+      channelKey,
+    }),
+
+  getEpgGrid: (params: EpgGridParams, providerId?: string | null) =>
+    invoke<EpgGridResponse>('get_epg_grid', {
+      params,
+      providerId: providerId ?? null,
+    }),
+
+  getEpgProgramDetail: (sourceId: string, programId: number) =>
+    invoke<EpgProgramDetail | null>('get_epg_program_detail', {
+      sourceId,
+      programId,
     }),
 };
 

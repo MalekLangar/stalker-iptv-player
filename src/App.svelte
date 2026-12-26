@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-  import { Server, Loader2, Activity, Disc, Download } from 'lucide-svelte';
+  import { Server, Loader2, Activity, Disc, Download, Tv, CalendarRange } from 'lucide-svelte';
   import { check, type Update } from '@tauri-apps/plugin-updater';
   import { api, formatDaysRemaining, formatExpiryDisplay, normalizeConnectionError } from './lib/api';
   import type {
     ActiveTab,
     AppSettings,
+    ChannelItem,
     ConnectionDiagnostic,
+    EpgGridChannelMeta,
     FailoverSwitchedPayload,
     FavoriteItem,
     PersistedStore,
@@ -19,6 +21,7 @@
   import RecordingsModal from './lib/components/RecordingsModal.svelte';
   import UpdateModal from './lib/components/UpdateModal.svelte';
   import LiveTvView from './lib/components/LiveTvView.svelte';
+  import TvGuideView from './lib/components/TvGuideView.svelte';
   import VodView from './lib/components/VodView.svelte';
   import SeriesView from './lib/components/SeriesView.svelte';
   import FavoritesView from './lib/components/FavoritesView.svelte';
@@ -41,6 +44,8 @@
   });
 
   let activeTab: ActiveTab = $state('live');
+  let liveSubView: 'channels' | 'guide' = $state('channels');
+  let liveTvViewRef: ReturnType<typeof LiveTvView> | undefined = $state();
   let isConnected = $state(false);
   let connectingId: string | null = $state(null);
   let connectionError: ConnectionDiagnostic | null = $state(null);
@@ -158,6 +163,55 @@
   function handleSettingsUpdated(settings: AppSettings) {
     store = { ...store, settings };
   }
+
+  async function switchLiveSubView(next: 'channels' | 'guide') {
+    activeTab = 'live';
+    liveSubView = next;
+    if (next === 'guide') {
+      // Hide native libmpv child window immediately to guarantee airspace safety on Windows
+      void api.mpvSetVisible(false).catch(() => {});
+    } else {
+      await tick();
+      window.dispatchEvent(new Event('resize'));
+    }
+  }
+
+  async function handleWatchLiveFromGuide(meta: EpgGridChannelMeta) {
+    let channelItem: ChannelItem = {
+      id: meta.id,
+      number: meta.number,
+      name: meta.name,
+      logo: meta.logo,
+      category_id: meta.category_id,
+      cmd: meta.cmd,
+      has_archive: meta.has_archive,
+      archive_duration_hours: meta.archive_duration_hours,
+      canonical_id: meta.canonical_id,
+      epg_id: meta.epg_id,
+      feed_count: meta.feed_count,
+    };
+    if (activePortal) {
+      const resolved = await api.getCanonicalChannel(activePortal.id, meta.id).catch(() => null);
+      if (resolved) {
+        channelItem = resolved;
+      }
+    }
+    await switchLiveSubView('channels');
+    await tick();
+    if (liveTvViewRef) {
+      await liveTvViewRef.playChannelFromGuide(channelItem);
+    }
+  }
+
+  async function handleManageEpgSources() {
+    activeTab = 'settings';
+    await tick();
+    const el = document.getElementById('epg-sources-section');
+    if (el) {
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      el.scrollIntoView({ behavior: reduced ? 'auto' : 'smooth', block: 'start' });
+    }
+  }
 </script>
 
 <div class="flex h-screen w-screen min-h-0 overflow-hidden bg-surface-950 text-slate-100">
@@ -186,6 +240,39 @@
             </span>
           {/if}
         </button>
+
+        {#if activePortal && isConnected}
+          <div
+            class="flex items-center rounded-lg border border-surface-700 bg-surface-950 p-0.5"
+            role="tablist"
+            aria-label="Live TV View Switch"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'live' && liveSubView === 'channels'}
+              onclick={() => void switchLiveSubView('channels')}
+              class="flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors {activeTab === 'live' && liveSubView === 'channels'
+                ? 'bg-accent-500/20 text-accent-400'
+                : 'text-slate-400 hover:bg-surface-850 hover:text-slate-200'}"
+            >
+              <Tv class="h-3.5 w-3.5" />
+              <span>Channels</span>
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'live' && liveSubView === 'guide'}
+              onclick={() => void switchLiveSubView('guide')}
+              class="flex items-center gap-1.5 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors {activeTab === 'live' && liveSubView === 'guide'
+                ? 'bg-accent-500/20 text-accent-400'
+                : 'text-slate-400 hover:bg-surface-850 hover:text-slate-200'}"
+            >
+              <CalendarRange class="h-3.5 w-3.5" />
+              <span>TV Guide</span>
+            </button>
+          </div>
+        {/if}
       </div>
 
       <div class="flex items-center gap-2">
@@ -259,18 +346,31 @@
         </button>
       </div>
     {:else if activeTab === 'live'}
-      <LiveTvView
-        portal={activePortal}
-        portals={store.portals}
-        favorites={store.favorites}
-        defaultToVlc={store.settings.default_to_vlc}
-        channelMergingEnabled={store.settings.channel_merging_enabled ?? true}
-        categoryUnificationEnabled={store.settings.category_unification_enabled ?? true}
-        onSettingsUpdated={handleSettingsUpdated}
-        onToggleFavorite={handleToggleFavorite}
-        onOffsetUpdated={handleOffsetUpdated}
-        onNotify={notify}
-      />
+      <div class="h-full w-full" class:hidden={liveSubView === 'guide'}>
+        <LiveTvView
+          bind:this={liveTvViewRef}
+          portal={activePortal}
+          portals={store.portals}
+          favorites={store.favorites}
+          defaultToVlc={store.settings.default_to_vlc}
+          channelMergingEnabled={store.settings.channel_merging_enabled ?? true}
+          categoryUnificationEnabled={store.settings.category_unification_enabled ?? true}
+          onSettingsUpdated={handleSettingsUpdated}
+          onToggleFavorite={handleToggleFavorite}
+          onOffsetUpdated={handleOffsetUpdated}
+          onNotify={notify}
+        />
+      </div>
+      {#if liveSubView === 'guide'}
+        <TvGuideView
+          portal={activePortal}
+          channelMergingEnabled={store.settings.channel_merging_enabled ?? true}
+          categoryUnificationEnabled={store.settings.category_unification_enabled ?? true}
+          onWatchLive={handleWatchLiveFromGuide}
+          onManageEpgSources={handleManageEpgSources}
+          onNotify={notify}
+        />
+      {/if}
     {:else if activeTab === 'vod'}
       <VodView
         portal={activePortal}

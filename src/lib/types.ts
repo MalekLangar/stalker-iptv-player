@@ -595,3 +595,99 @@ export interface ProviderCategoryRow {
   link_origin: string;
   hidden: boolean;
 }
+
+export type EpgSourceType = 'url' | 'file';
+
+export interface EpgSourceDto {
+  id: string;
+  name: string;
+  source_type: EpgSourceType | string;
+  location: string;
+  enabled: boolean;
+  priority: number;
+  tz_offset_min: number;
+  last_refreshed_at: number | null;
+  last_status: 'idle' | 'ok' | 'error' | string;
+  last_error: string | null;
+  channel_count: number;
+  programme_count: number;
+}
+
+export interface EpgImportStats {
+  source_id: string;
+  channel_count: number;
+  programme_count: number;
+  skipped_count: number;
+  pruned_count: number;
+  auto_matched_count: number;
+}
+
+export interface EpgChannelSearchHit {
+  source_id: string;
+  source_name: string;
+  xmltv_id: string;
+  display_name: string;
+  norm_name: string;
+  region_tag: string | null;
+  icon_url: string | null;
+}
+
+export interface EpgGridParams {
+  limit: number;
+  offset: number;
+  scope_type: 'all' | 'unified' | 'provider';
+  scope_value?: string | null;
+  channel_merging_enabled: boolean;
+  search?: string | null;
+  category_hint?: string | null;
+  window_start_utc: number;
+  window_end_utc: number;
+}
+
+export interface EpgGridChannelMeta {
+  id: string;
+  canonical_id: string | null;
+  number: string;
+  name: string;
+  logo: string | null;
+  category_id: string;
+  cmd: string;
+  has_archive: boolean;
+  archive_duration_hours: number | null;
+  epg_id: string | null;
+  feed_count: number;
+}
+
+export interface EpgGridProgram {
+  id: number;
+  start_utc: number;
+  stop_utc: number;
+  title: string;
+  category: string;
+  has_description: boolean;
+}
+
+export interface EpgGridRow {
+  channel_meta: EpgGridChannelMeta;
+  epg_source_id?: string | null;
+  epg_source_label: string | null;
+  programs: EpgGridProgram[];
+}
+
+export interface EpgGridResponse {
+  total_channels: number;
+  rows: EpgGridRow[];
+}
+
+export interface EpgProgramDetail {
+  id: number;
+  source_id: string;
+  xmltv_id: string;
+  title: string;
+  subtitle: string;
+  description: string;
+  category: string;
+  icon_url: string | null;
+  start_utc: number;
+  stop_utc: number;
+}

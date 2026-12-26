@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 pub const CATALOG_DB_FILENAME: &str = "catalog.db";
 pub const NORMALIZER_VERSION: i64 = 2;
-pub const SCHEMA_PERF_VERSION: &str = "4";
+pub const SCHEMA_PERF_VERSION: &str = "5";
 const SCHEMA_PERF_VERSION_KEY: &str = "schema_perf_version";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -120,6 +120,7 @@ impl CatalogDb {
             migrate_category_unifier_schema(&conn)?;
             migrate_audio_prefs_schema(&conn)?;
             migrate_search_and_perf_schema(&conn)?;
+            crate::custom_epg::migrate_custom_epg_schema(&conn)?;
             seed_builtin_collections(&conn)?;
             let _ = conn.execute(
                 "INSERT INTO catalog_meta (key, value) VALUES (?1, ?2)
@@ -144,6 +145,7 @@ impl CatalogDb {
         migrate_category_unifier_schema(&conn)?;
         migrate_audio_prefs_schema(&conn)?;
         migrate_search_and_perf_schema(&conn)?;
+        crate::custom_epg::migrate_custom_epg_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         let _ = conn.execute(
             "INSERT INTO catalog_meta (key, value) VALUES (?1, ?2)

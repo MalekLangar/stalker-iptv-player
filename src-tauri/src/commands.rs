@@ -9,6 +9,15 @@ use crate::channel_matcher::{
     resolve_match_candidate_sync, run_channel_matching, unmerge_all_channels_sync,
     unmerge_channel_sync, LinkedGroupDto, MatchCandidateDto, MatchRunSummary, MatcherConfig,
 };
+use crate::custom_epg::{
+    add_epg_source_sync, clear_channel_epg_override_sync, delete_epg_source_sync,
+    download_epg_to_temp_file, fetch_batch_custom_epg_events_sync, get_epg_grid_sync,
+    get_epg_program_detail_sync, get_epg_source_sync, import_xmltv_from_file,
+    list_epg_sources_sync, record_epg_source_error, search_epg_channels_sync,
+    set_channel_epg_override_sync, update_epg_source_sync, EpgChannelSearchHit, EpgGridParams,
+    EpgGridResponse, EpgImportStats, EpgProgramDetail, EpgSourceDto, EPG_DOWNLOAD_TIMEOUT_SECS,
+    MAX_EPG_COMPRESSED_BYTES,
+};
 use crate::downloads::DownloadManager;
 use crate::failover_ranker::{
     load_failover_candidates_for_channel_sync, max_failover_attempts, rank_candidates,
@@ -960,7 +969,25 @@ pub async fn get_channel_epg(
     };
 
     let (offset_minutes, ttl_secs) = get_epg_settings(&state, &session.portal_id).await;
+    let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
     let now_ts = Utc::now().timestamp();
+
+    // Check Custom EPG first (4-tier priority: manual -> auto_id -> auto_name -> portal fallback).
+    {
+        let pid = session.portal_id.clone();
+        let ch_req = vec![channel_id.clone()];
+        if let Ok(mut custom_map) = state
+            .catalog_db
+            .with_conn(move |conn| {
+                fetch_batch_custom_epg_events_sync(conn, &pid, &ch_req, merge_enabled, now_ts)
+            })
+            .await
+        {
+            if let Some(custom_events) = custom_map.remove(&channel_id) {
+                return Ok(build_epg_summary(&channel_id, &custom_events, 0));
+            }
+        }
+    }
 
     let cached_events = if !force_refresh {
         let mut cache = state.epg_cache.lock().await;
@@ -1001,6 +1028,7 @@ pub async fn get_batch_now_playing(
     };
 
     let (offset_minutes, ttl_secs) = get_epg_settings(&state, &session.portal_id).await;
+    let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
     let now_ts = Utc::now().timestamp();
 
     let mut seen = HashSet::new();
@@ -1013,9 +1041,26 @@ pub async fn get_batch_now_playing(
     let mut out = HashMap::new();
     let mut missing = Vec::new();
 
+    // Batch-resolve Custom EPG in one blocking SQLite call; unresolved channels fall back below.
+    let custom_hits = {
+        let pid = session.portal_id.clone();
+        let req_ids = bounded_ids.clone();
+        state
+            .catalog_db
+            .with_conn(move |conn| {
+                fetch_batch_custom_epg_events_sync(conn, &pid, &req_ids, merge_enabled, now_ts)
+            })
+            .await
+            .unwrap_or_default()
+    };
+
     {
         let mut cache = state.epg_cache.lock().await;
         for ch_id in &bounded_ids {
+            if let Some(custom_events) = custom_hits.get(ch_id) {
+                out.insert(ch_id.clone(), build_epg_summary(ch_id, custom_events, 0));
+                continue;
+            }
             if let Some(entry) = cache.get(ch_id) {
                 if now_ts - entry.fetched_at < ttl_secs {
                     out.insert(
@@ -3666,6 +3711,231 @@ pub async fn resync_auto_categories(
     state
         .catalog_db
         .resync_auto_categories(provider_id, scope)
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Custom EPG (XMLTV) & Windowed TV Guide Commands
+// ---------------------------------------------------------------------------
+
+async fn refresh_epg_source_inner(
+    state: &AppState,
+    source_id: &str,
+) -> Result<EpgImportStats, String> {
+    let sid = source_id.to_string();
+    let source = state
+        .catalog_db
+        .with_conn(move |conn| get_epg_source_sync(conn, &sid))
+        .await?
+        .ok_or_else(|| format!("EPG source '{source_id}' not found."))?;
+
+    let now_utc = Utc::now().timestamp();
+    let import_res: Result<EpgImportStats, String> = if source.source_type == "url" {
+        let dl_res = download_epg_to_temp_file(
+            state.http_client_for(false),
+            &source.location,
+            MAX_EPG_COMPRESSED_BYTES,
+            EPG_DOWNLOAD_TIMEOUT_SECS,
+        )
+        .await;
+        match dl_res {
+            Ok(temp_file) => {
+                let sid_imp = source.id.clone();
+                let tz = source.tz_offset_min;
+                let path = temp_file.path().to_path_buf();
+                let res = state
+                    .catalog_db
+                    .with_conn(move |conn| import_xmltv_from_file(conn, &sid_imp, &path, tz, now_utc))
+                    .await;
+                drop(temp_file);
+                res
+            }
+            Err(e) => Err(e),
+        }
+    } else {
+        let sid_imp = source.id.clone();
+        let loc = source.location.clone();
+        let tz = source.tz_offset_min;
+        state
+            .catalog_db
+            .with_conn(move |conn| {
+                let safe = crate::custom_epg::validate_local_epg_path(&loc)?;
+                import_xmltv_from_file(conn, &sid_imp, &safe, tz, now_utc)
+            })
+            .await
+    };
+
+    if let Err(ref err_msg) = import_res {
+        let sid_err = source.id.clone();
+        let msg = err_msg.clone();
+        let _ = state
+            .catalog_db
+            .with_conn(move |conn| record_epg_source_error(conn, &sid_err, &msg))
+            .await;
+    }
+
+    import_res
+}
+
+#[tauri::command]
+pub async fn list_epg_sources(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<EpgSourceDto>, String> {
+    state
+        .catalog_db
+        .with_conn(|conn| list_epg_sources_sync(conn))
+        .await
+}
+
+#[tauri::command]
+pub async fn add_epg_source(
+    state: State<'_, Arc<AppState>>,
+    name: String,
+    source_type: String,
+    location: String,
+    priority: Option<i64>,
+    tz_offset_min: Option<i32>,
+) -> Result<EpgSourceDto, String> {
+    let prio = priority.unwrap_or(100);
+    let tz = tz_offset_min.unwrap_or(0);
+    state
+        .catalog_db
+        .with_conn(move |conn| add_epg_source_sync(conn, &name, &source_type, &location, prio, tz))
+        .await
+}
+
+#[tauri::command]
+pub async fn update_epg_source(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    name: Option<String>,
+    location: Option<String>,
+    enabled: Option<bool>,
+    priority: Option<i64>,
+    tz_offset_min: Option<i32>,
+) -> Result<EpgSourceDto, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            update_epg_source_sync(conn, &id, name, location, enabled, priority, tz_offset_min)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn delete_epg_source(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<bool, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| delete_epg_source_sync(conn, &id))
+        .await
+}
+
+#[tauri::command]
+pub async fn refresh_epg_source(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+) -> Result<EpgImportStats, String> {
+    refresh_epg_source_inner(&state, &id).await
+}
+
+#[tauri::command]
+pub async fn refresh_all_epg_sources(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<EpgImportStats>, String> {
+    let sources = state
+        .catalog_db
+        .with_conn(|conn| list_epg_sources_sync(conn))
+        .await?;
+    let mut results = Vec::new();
+    for src in sources {
+        if !src.enabled {
+            continue;
+        }
+        if let Ok(stats) = refresh_epg_source_inner(&state, &src.id).await {
+            results.push(stats);
+        }
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn search_epg_channels(
+    state: State<'_, Arc<AppState>>,
+    query: String,
+    source_id_opt: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<EpgChannelSearchHit>, String> {
+    let lim = limit.unwrap_or(50);
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            search_epg_channels_sync(conn, &query, source_id_opt.as_deref(), lim)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn set_channel_epg_override(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    channel_key: String,
+    source_id: String,
+    xmltv_id: String,
+) -> Result<(), String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| {
+            set_channel_epg_override_sync(conn, &provider_id, &channel_key, &source_id, &xmltv_id)
+        })
+        .await
+}
+
+#[tauri::command]
+pub async fn clear_channel_epg_override(
+    state: State<'_, Arc<AppState>>,
+    provider_id: String,
+    channel_key: String,
+) -> Result<bool, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| clear_channel_epg_override_sync(conn, &provider_id, &channel_key))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_epg_grid(
+    state: State<'_, Arc<AppState>>,
+    params: EpgGridParams,
+    provider_id: Option<String>,
+) -> Result<EpgGridResponse, String> {
+    let pid = match provider_id.filter(|s| !s.trim().is_empty()) {
+        Some(p) => p,
+        None => state
+            .session
+            .read()
+            .await
+            .as_ref()
+            .map(|s| s.portal_id.clone())
+            .ok_or_else(|| "Not connected to any portal".to_string())?,
+    };
+    state
+        .catalog_db
+        .with_conn(move |conn| get_epg_grid_sync(conn, &pid, &params))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_epg_program_detail(
+    state: State<'_, Arc<AppState>>,
+    source_id: String,
+    program_id: i64,
+) -> Result<Option<EpgProgramDetail>, String> {
+    state
+        .catalog_db
+        .with_conn(move |conn| get_epg_program_detail_sync(conn, &source_id, program_id))
         .await
 }
 

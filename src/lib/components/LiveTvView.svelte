@@ -1090,6 +1090,11 @@
     }
   }
 
+  export async function playChannelFromGuide(ch: ChannelItem) {
+    selectedChannel = ch;
+    await handlePlayChannel(ch);
+  }
+
   async function handlePlayChannel(ch: ChannelItem, forceVlc?: boolean) {
     if (playbackBusy) return;
     playbackBusy = true;

@@ -8,6 +8,7 @@
   import type { AppSettings, AudioNormPreset, DefaultPlayer, PortalProfile, VlcStatus } from '../types';
   import PinModal from './PinModal.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
+  import EpgSourcesPanel from './EpgSourcesPanel.svelte';
 
   interface Props {
     settings: AppSettings;
@@ -467,6 +468,8 @@
         />
       </label>
     </section>
+
+    <EpgSourcesPanel {onNotify} />
 
     {#if activePortal}
       <section class="rounded-2xl border border-surface-700 bg-surface-900 p-5 space-y-3">

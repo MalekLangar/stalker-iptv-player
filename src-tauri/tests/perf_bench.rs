@@ -12,6 +12,9 @@ use stalker_pulse_lib::channel_matcher::{
     run_channel_matching, unmerge_all_channels_sync, MatcherConfig,
 };
 use stalker_pulse_lib::channel_normalizer::normalize_channel;
+use stalker_pulse_lib::custom_epg::{
+    get_epg_grid_sync, import_xmltv_from_bytes, EpgGridParams, EpgGridResponse,
+};
 use stalker_pulse_lib::models::{ChannelItem, PagedChannelResponse};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -719,6 +722,152 @@ fn perf_bench_full_backend_suite() {
         let _ = Duration::from_secs(0);
         Ok(())
     })).unwrap();
+
+    println!("=========================================================================");
+}
+
+fn build_synthetic_xmltv(channel_count: usize, progs_per_channel: usize, base_epoch: i64) -> Vec<u8> {
+    use chrono::{TimeZone, Utc};
+    let mut xml = String::with_capacity(channel_count * progs_per_channel * 180);
+    xml.push_str(r#"<?xml version="1.0" encoding="UTF-8"?><tv>"#);
+    for c in 0..channel_count {
+        xml.push_str(&format!(
+            "<channel id=\"epg.{c}\"><display-name>Channel {c} HD</display-name></channel>"
+        ));
+    }
+    let categories = ["Sports", "Movies", "News", "Documentary", "Entertainment"];
+    for c in 0..channel_count {
+        for p in 0..progs_per_channel {
+            let start = base_epoch + (p as i64) * 1800; // 30-min slots
+            let stop = start + 1800;
+            let s_str = Utc
+                .timestamp_opt(start, 0)
+                .single()
+                .unwrap()
+                .format("%Y%m%d%H%M%S +0000");
+            let e_str = Utc
+                .timestamp_opt(stop, 0)
+                .single()
+                .unwrap()
+                .format("%Y%m%d%H%M%S +0000");
+            let cat = categories[(c + p) % categories.len()];
+            xml.push_str(&format!(
+                "<programme start=\"{s_str}\" stop=\"{e_str}\" channel=\"epg.{c}\">\
+                 <title>Show {c}-{p}</title>\
+                 <desc>Detailed description for synthetic programme {c}-{p} with extra text for payload size check.</desc>\
+                 <category>{cat}</category></programme>"
+            ));
+        }
+    }
+    xml.push_str("</tv>");
+    xml.into_bytes()
+}
+
+#[test]
+#[ignore]
+fn perf_bench_custom_epg_50k() {
+    use chrono::NaiveDateTime;
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let temp = TempBenchDir::new("epg_bench");
+    let db = CatalogDb::open(temp.db_path()).expect("open epg bench db");
+
+    let base_epoch = NaiveDateTime::parse_from_str("20261226120000", "%Y%m%d%H%M%S")
+        .unwrap()
+        .and_utc()
+        .timestamp();
+    let num_epg_channels = 500usize;
+    let progs_per_channel = 100usize; // 50,000 programmes (~50h span)
+
+    let groups = generate_raw_groups(0);
+    let channels = generate_channels(0, 2_000, &groups);
+    let xml_bytes = build_synthetic_xmltv(num_epg_channels, progs_per_channel, base_epoch);
+
+    println!("=========================================================================");
+    println!(
+        "Custom EPG Benchmark (50,000 programmes, {} bytes XML, 50ch x 4h window)",
+        xml_bytes.len()
+    );
+    println!("=========================================================================");
+
+    rt.block_on(async {
+        db.with_conn(move |conn| {
+            upsert_provider_sync(conn, "p1", "Provider Alpha", "stalker", "p1")?;
+            upsert_live_channels_with_options_sync(conn, "p1", &channels, true, false)?;
+            conn.execute(
+                "INSERT INTO epg_sources (id, name, source_type, location, enabled, priority, tz_offset_min, last_status)
+                 VALUES ('src_bench', 'Bench XMLTV', 'url', 'https://bench.example.invalid/epg.xml', 1, 10, 0, 'idle')",
+                [],
+            )
+            .map_err(|e| e.to_string())?;
+
+            let t_imp = Instant::now();
+            let stats = import_xmltv_from_bytes(conn, "src_bench", &xml_bytes, 0, base_epoch)?;
+            let imp_ms = t_imp.elapsed().as_secs_f64() * 1000.0;
+            println!(
+                "{:<44} | {:>8.2} ms | ch {:>4} | prog {:>6} | matched {:>5}",
+                "XMLTV streaming import (50k)",
+                imp_ms,
+                stats.channel_count,
+                stats.programme_count,
+                stats.auto_matched_count
+            );
+
+            let win_start = base_epoch;
+            let win_end = base_epoch + 4 * 3600;
+            bench(
+                "get_epg_grid (50ch x 4h, merge=ON)",
+                2,
+                11,
+                |r: &EpgGridResponse| r.rows.iter().map(|row| row.programs.len()).sum(),
+                || {
+                    get_epg_grid_sync(
+                        conn,
+                        "p1",
+                        &EpgGridParams {
+                            limit: 50,
+                            offset: 0,
+                            scope_type: "all".into(),
+                            scope_value: None,
+                            channel_merging_enabled: true,
+                            search: None,
+                            category_hint: None,
+                            window_start_utc: win_start,
+                            window_end_utc: win_end,
+                        },
+                    )
+                    .unwrap()
+                },
+            );
+            bench(
+                "get_epg_grid (50ch x 4h, merge=OFF)",
+                2,
+                11,
+                |r: &EpgGridResponse| r.rows.iter().map(|row| row.programs.len()).sum(),
+                || {
+                    get_epg_grid_sync(
+                        conn,
+                        "p1",
+                        &EpgGridParams {
+                            limit: 50,
+                            offset: 0,
+                            scope_type: "all".into(),
+                            scope_value: None,
+                            channel_merging_enabled: false,
+                            search: None,
+                            category_hint: None,
+                            window_start_utc: win_start,
+                            window_end_utc: win_end,
+                        },
+                    )
+                    .unwrap()
+                },
+            );
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
 
     println!("=========================================================================");
 }

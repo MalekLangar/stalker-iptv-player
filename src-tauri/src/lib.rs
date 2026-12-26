@@ -3,6 +3,7 @@ pub mod category_normalizer;
 pub mod channel_matcher;
 pub mod channel_normalizer;
 pub mod commands;
+pub mod custom_epg;
 pub mod downloads;
 pub mod failover_ranker;
 pub mod m3u;
@@ -216,6 +217,17 @@ pub fn run() {
             commands::set_grouping_settings,
             commands::unmerge_all_channels,
             commands::unmerge_all_categories,
+            commands::list_epg_sources,
+            commands::add_epg_source,
+            commands::update_epg_source,
+            commands::delete_epg_source,
+            commands::refresh_epg_source,
+            commands::refresh_all_epg_sources,
+            commands::search_epg_channels,
+            commands::set_channel_epg_override,
+            commands::clear_channel_epg_override,
+            commands::get_epg_grid,
+            commands::get_epg_program_detail,
         ])
         .run(tauri::generate_context!())
         .expect("Error while running StalkerPulse application");
