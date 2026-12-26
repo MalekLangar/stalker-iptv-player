@@ -15,17 +15,24 @@
     Play,
     RotateCcw,
     RotateCw,
+    SlidersHorizontal,
     Volume2,
     VolumeX,
     X,
   } from 'lucide-svelte';
   import { api } from '../api';
-  import type { ChannelFeedDto, MpvBounds, MpvPlaybackState } from '../types';
+  import type {
+    AudioNormPreset,
+    ChannelFeedDto,
+    MpvBounds,
+    MpvPlaybackState,
+  } from '../types';
 
   interface Props {
     streamUrl: string | null;
     title: string;
     isLive?: boolean;
+    canonicalId?: string | null;
     backupUrls?: string[];
     startSecs?: number;
     feeds?: ChannelFeedDto[];
@@ -54,6 +61,7 @@
     streamUrl,
     title,
     isLive = false,
+    canonicalId = null,
     backupUrls = [],
     startSecs,
     feeds = [],
@@ -81,6 +89,12 @@
   let seekPreviewSecs = $state(0);
   let volumeLevel = $state(100);
   let lastNonZeroVolume = $state(100);
+  let audioPopoverOpen = $state(false);
+  let globalAudioNormPreset: AudioNormPreset = $state('off');
+  let globalNormalizeDownmix = $state(false);
+  let channelVolumeOffset = $state(0);
+  let channelNormOverride: AudioNormPreset | null = $state(null);
+  let audioPrefsSaving = $state(false);
   let playerError: string | null = $state(null);
   let mpvFallbackNotice: string | null = $state(null);
   let reconnecting = $state(false);
@@ -369,6 +383,7 @@
           remoteId: opts?.remoteId ?? null,
           stopFirst: opts?.stopFirst ?? false,
           delayMs: opts?.delayMs ?? 0,
+          canonicalId: canonicalId ?? null,
         });
         if (mySeq !== attachSeq) return;
         mpvState = state;
@@ -585,12 +600,18 @@
             remoteId: feedOpts.remoteId ?? null,
             stopFirst: feedOpts.stopFirst ?? false,
             delayMs: feedOpts.delayMs ?? 0,
+            canonicalId: canonicalId ?? null,
           });
           if (expectedSeq !== attachSeq) return;
           mpvState = state;
         } else {
           const boundsInfo = getViewportBounds();
-          const state = await api.mpvPlay(targetUrl, undefined, boundsInfo?.bounds);
+          const state = await api.mpvPlay(
+            targetUrl,
+            undefined,
+            boundsInfo?.bounds,
+            canonicalId ?? null
+          );
           if (expectedSeq !== attachSeq) return;
           mpvState = state;
         }
@@ -657,6 +678,7 @@
       isFullscreen = false;
       void getCurrentWindow().setFullscreen(false).catch(() => {});
     }
+    audioPopoverOpen = false;
     latestKnownPos = 0;
     latestKnownDur = 0;
     lastSentVisible = null;
@@ -777,14 +799,16 @@
 
     const boundsInfo = getViewportBounds();
     try {
-      const state = await api.mpvPlay(url, startSecs, boundsInfo?.bounds);
+      const state = await api.mpvPlay(url, startSecs, boundsInfo?.bounds, canonicalId ?? null);
       if (mySeq !== attachSeq) {
         void api.mpvStop().catch(() => {});
         return;
       }
       backendMode = 'mpv';
       mpvState = state;
-      volumeLevel = Math.round(state.volume ?? 100);
+      volumeLevel = Math.round(state.base_volume ?? state.volume ?? 100);
+      channelVolumeOffset = state.channel_volume_offset ?? channelVolumeOffset;
+      void refreshAudioPrefs(canonicalId);
       lastSentVisible = null;
       lastSentBoundsKey = '';
       scheduleBoundsSync(true);
@@ -854,6 +878,100 @@
     }
   }
 
+  async function refreshAudioPrefs(cid: string | null) {
+    try {
+      const globalPrefs = await api.getAudioSettings();
+      globalAudioNormPreset = globalPrefs.audio_norm_preset;
+      globalNormalizeDownmix = globalPrefs.audio_normalize_downmix;
+    } catch {}
+    if (cid) {
+      try {
+        const ch = await api.getChannelAudioPrefs(cid);
+        channelVolumeOffset = ch.volume_offset;
+        channelNormOverride = ch.norm_override;
+      } catch {
+        channelVolumeOffset = 0;
+        channelNormOverride = null;
+      }
+    } else {
+      channelVolumeOffset = 0;
+      channelNormOverride = null;
+    }
+  }
+
+  function normPresetShortLabel(preset: AudioNormPreset): string {
+    switch (preset) {
+      case 'night':
+        return 'Night';
+      case 'dialogue':
+        return 'Dialogue';
+      case 'loudnorm':
+        return 'Loudnorm';
+      default:
+        return 'Off';
+    }
+  }
+
+  async function handleNormOverrideSelect(value: 'global' | AudioNormPreset) {
+    audioPrefsSaving = true;
+    try {
+      if (canonicalId) {
+        const nextOverride = value === 'global' ? null : value;
+        const saved = await api.setChannelAudioPrefs(
+          canonicalId,
+          channelVolumeOffset,
+          nextOverride
+        );
+        channelNormOverride = saved.norm_override;
+      } else {
+        const nextGlobal = value === 'global' ? globalAudioNormPreset : value;
+        const saved = await api.setAudioSettings(nextGlobal, globalNormalizeDownmix);
+        globalAudioNormPreset = saved.audio_norm_preset;
+        globalNormalizeDownmix = saved.audio_normalize_downmix;
+      }
+    } catch (err) {
+      playerError = String(err);
+    } finally {
+      audioPrefsSaving = false;
+    }
+  }
+
+  async function handleDownmixToggle(next: boolean) {
+    globalNormalizeDownmix = next;
+    try {
+      const saved = await api.setAudioSettings(globalAudioNormPreset, next);
+      globalAudioNormPreset = saved.audio_norm_preset;
+      globalNormalizeDownmix = saved.audio_normalize_downmix;
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
+  async function handleChannelOffsetInput(nextOffset: number) {
+    const clamped = Math.max(-30, Math.min(50, Math.round(nextOffset)));
+    channelVolumeOffset = clamped;
+    try {
+      const state = await api.mpvApplyAudioSettings({ volumeOffset: clamped });
+      mpvState = state;
+    } catch {}
+  }
+
+  async function handleChannelOffsetCommit(nextOffset: number) {
+    const clamped = Math.max(-30, Math.min(50, Math.round(nextOffset)));
+    channelVolumeOffset = clamped;
+    if (!canonicalId) return;
+    try {
+      const saved = await api.setChannelAudioPrefs(
+        canonicalId,
+        clamped,
+        channelNormOverride
+      );
+      channelVolumeOffset = saved.volume_offset;
+    } catch (err) {
+      playerError = String(err);
+    }
+  }
+
   async function handleAudioTrackChange(e: Event) {
     const id = Number((e.currentTarget as HTMLSelectElement).value);
     try {
@@ -903,9 +1021,21 @@
     scheduleBoundsSync();
   }
 
+  function toggleAudioStrip() {
+    audioPopoverOpen = !audioPopoverOpen;
+    void tick().then(() => scheduleBoundsSync(true));
+  }
+
   function handleWindowKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && isFullscreen) {
-      void toggleFullscreen();
+    if (e.key === 'Escape') {
+      if (audioPopoverOpen) {
+        audioPopoverOpen = false;
+        void tick().then(() => scheduleBoundsSync(true));
+        return;
+      }
+      if (isFullscreen) {
+        void toggleFullscreen();
+      }
     }
   }
 
@@ -917,7 +1047,7 @@
       if (!seekDragging) {
         seekPreviewSecs = s.position_secs;
       }
-      volumeLevel = Math.round(s.volume ?? volumeLevel);
+      volumeLevel = Math.round(s.base_volume ?? volumeLevel);
 
       if (userPaused) {
         lastProgressAt = Date.now();
@@ -1001,6 +1131,13 @@
     }
   });
 
+  $effect(() => {
+    const cid = canonicalId;
+    if (streamUrl) {
+      void refreshAudioPrefs(cid);
+    }
+  });
+
   onDestroy(() => {
     unlistenMpv?.();
     resizeObserver?.disconnect();
@@ -1027,6 +1164,16 @@
   const activeFeed = $derived(
     feeds.find((f) => f.provider_channel_id === activeFeedId) ?? feeds[0] ?? null
   );
+  const resolvedNormPreset = $derived<AudioNormPreset>(
+    channelNormOverride ?? globalAudioNormPreset
+  );
+  const effectiveVolume = $derived(
+    Math.max(0, Math.min(150, volumeLevel + channelVolumeOffset))
+  );
+  const normButtonActive = $derived(
+    resolvedNormPreset !== 'off' || channelVolumeOffset !== 0 || globalNormalizeDownmix
+  );
+  const audioNormWarning = $derived(mpvState?.audio_norm_warning ?? null);
 </script>
 
 {#if streamUrl}
@@ -1265,7 +1412,9 @@
                 value={volumeLevel}
                 oninput={(e) => handleVolumeChange(Number((e.currentTarget as HTMLInputElement).value))}
                 class="h-1.5 w-24 shrink-0 cursor-pointer accent-accent-500"
-                title={`Volume: ${volumeLevel}%`}
+                title={channelVolumeOffset !== 0
+                  ? `Volume: ${volumeLevel}% (${channelVolumeOffset > 0 ? '+' : ''}${channelVolumeOffset}% ch → ${effectiveVolume}%)`
+                  : `Volume: ${volumeLevel}%`}
               />
             </div>
           </div>
@@ -1334,6 +1483,23 @@
 
             <button
               type="button"
+              aria-expanded={audioPopoverOpen}
+              onclick={toggleAudioStrip}
+              title="Audio Normalization, 5.1 Downmix & Channel Volume Offset"
+              class="flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 text-[11px] font-medium transition-colors {normButtonActive || audioPopoverOpen
+                ? 'border-accent-500/60 bg-accent-500/20 text-accent-200 hover:bg-accent-500/30'
+                : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-accent-500/50 hover:text-white'}"
+            >
+              <SlidersHorizontal class="h-3.5 w-3.5" />
+              <span>
+                Norm: {normPresetShortLabel(resolvedNormPreset)}{channelVolumeOffset !== 0
+                  ? ` ${channelVolumeOffset > 0 ? '+' : ''}${channelVolumeOffset}%`
+                  : ''}
+              </span>
+            </button>
+
+            <button
+              type="button"
               onclick={handleLoadSubtitleFile}
               title="Load external .srt / .vtt subtitle"
               class="flex shrink-0 items-center gap-1 rounded-lg border border-surface-700 bg-surface-850 px-2 py-1 text-[11px] font-medium text-slate-200 hover:border-accent-500/50 hover:text-white"
@@ -1343,6 +1509,142 @@
             </button>
           </div>
         </div>
+
+        {#if audioPopoverOpen}
+          <!-- Collapsible inline control strip docked inside bottom flex column (never overlaps native HWND) -->
+          <div
+            class="flex w-full flex-wrap items-center gap-x-3 gap-y-2 rounded-lg border border-surface-700/80 bg-surface-950/90 px-2.5 py-2"
+          >
+            <!-- Mode buttons -->
+            <div class="flex flex-wrap items-center gap-1" role="group" aria-label="Audio normalization mode">
+              {#if canonicalId}
+                <button
+                  type="button"
+                  disabled={audioPrefsSaving}
+                  onclick={() => handleNormOverrideSelect('global')}
+                  title={`Use global default (${normPresetShortLabel(globalAudioNormPreset)})`}
+                  class="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 {channelNormOverride === null
+                    ? 'border-accent-500 bg-accent-500/20 text-white'
+                    : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-surface-500 hover:text-white'}"
+                >
+                  Use Global
+                </button>
+              {/if}
+              <button
+                type="button"
+                disabled={audioPrefsSaving}
+                onclick={() => handleNormOverrideSelect('off')}
+                class="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 {(canonicalId ? channelNormOverride === 'off' : globalAudioNormPreset === 'off')
+                  ? 'border-accent-500 bg-accent-500/20 text-white'
+                  : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-surface-500 hover:text-white'}"
+              >
+                Off
+              </button>
+              <button
+                type="button"
+                disabled={audioPrefsSaving}
+                onclick={() => handleNormOverrideSelect('night')}
+                title="dynaudnorm — smoothest real-time leveling for live TV & sports"
+                class="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 {(canonicalId ? channelNormOverride === 'night' : globalAudioNormPreset === 'night')
+                  ? 'border-accent-500 bg-accent-500/20 text-white'
+                  : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-surface-500 hover:text-white'}"
+              >
+                Night
+              </button>
+              <button
+                type="button"
+                disabled={audioPrefsSaving}
+                onclick={() => handleNormOverrideSelect('dialogue')}
+                title="speechnorm — gentle boost for quiet speech"
+                class="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 {(canonicalId ? channelNormOverride === 'dialogue' : globalAudioNormPreset === 'dialogue')
+                  ? 'border-accent-500 bg-accent-500/20 text-white'
+                  : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-surface-500 hover:text-white'}"
+              >
+                Dialogue
+              </button>
+              <button
+                type="button"
+                disabled={audioPrefsSaving}
+                onclick={() => handleNormOverrideSelect('loudnorm')}
+                title="Single-pass EBU R128 loudnorm — may occasionally jump in loudness compared to Night"
+                class="rounded-md border px-2 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 {(canonicalId ? channelNormOverride === 'loudnorm' : globalAudioNormPreset === 'loudnorm')
+                  ? 'border-accent-500 bg-accent-500/20 text-white'
+                  : 'border-surface-700 bg-surface-850 text-slate-300 hover:border-surface-500 hover:text-white'}"
+              >
+                Loudnorm
+              </button>
+            </div>
+
+            <div class="hidden h-4 w-px bg-surface-700 sm:block"></div>
+
+            <!-- Styled dark-theme toggle switch for 5.1 -> Stereo Downmix -->
+            <button
+              type="button"
+              role="switch"
+              aria-checked={globalNormalizeDownmix}
+              onclick={() => handleDownmixToggle(!globalNormalizeDownmix)}
+              title="Enable libmpv audio-normalize-downmix for 5.1 to stereo"
+              class="flex shrink-0 items-center gap-2 rounded-md border border-surface-700/80 bg-surface-900 px-2 py-1 text-[11px] font-medium text-slate-200 transition-colors hover:border-surface-500"
+            >
+              <span class="whitespace-nowrap">5.1 → Stereo Downmix</span>
+              <span
+                class="relative inline-flex h-4 w-7 shrink-0 items-center rounded-full border transition-colors {globalNormalizeDownmix
+                  ? 'border-accent-400 bg-accent-500'
+                  : 'border-surface-600 bg-surface-800'}"
+              >
+                <span
+                  class="inline-block h-2.5 w-2.5 rounded-full bg-white shadow transition-transform {globalNormalizeDownmix
+                    ? 'translate-x-3.5'
+                    : 'translate-x-0.5'}"
+                ></span>
+              </span>
+            </button>
+
+            <div class="hidden h-4 w-px bg-surface-700 sm:block"></div>
+
+            <!-- Channel Offset slider (-30% to +50%) + readout + Reset -->
+            <div class="flex min-w-[200px] flex-1 items-center gap-2">
+              <span class="shrink-0 whitespace-nowrap text-[11px] font-medium text-slate-300">
+                Channel Offset
+              </span>
+              <input
+                type="range"
+                min={-30}
+                max={50}
+                step={1}
+                disabled={!canonicalId}
+                value={channelVolumeOffset}
+                aria-label="Channel Volume Offset"
+                oninput={(e) => handleChannelOffsetInput(Number((e.currentTarget as HTMLInputElement).value))}
+                onchange={(e) => handleChannelOffsetCommit(Number((e.currentTarget as HTMLInputElement).value))}
+                class="h-1.5 min-w-[72px] flex-1 cursor-pointer accent-accent-500 disabled:cursor-not-allowed disabled:opacity-40"
+              />
+              <span
+                class="min-w-[2.75rem] shrink-0 text-right font-mono text-[11px] font-semibold tabular-nums text-accent-300"
+                title={canonicalId ? `Effective volume: ${effectiveVolume}%` : 'Live TV only'}
+              >
+                {channelVolumeOffset > 0 ? '+' : ''}{channelVolumeOffset}%
+              </span>
+              <button
+                type="button"
+                disabled={!canonicalId || channelVolumeOffset === 0}
+                onclick={() => handleChannelOffsetCommit(0)}
+                class="shrink-0 rounded border border-surface-700 bg-surface-850 px-1.5 py-0.5 text-[10px] font-medium text-slate-300 hover:border-accent-500/50 hover:text-white disabled:opacity-40"
+              >
+                Reset
+              </button>
+            </div>
+
+            {#if audioNormWarning}
+              <div
+                class="flex w-full items-center gap-1.5 rounded-md border border-amber-500/40 bg-amber-500/10 px-2 py-1 text-[10px] leading-snug text-amber-200"
+              >
+                <AlertTriangle class="h-3.5 w-3.5 shrink-0 text-amber-400" />
+                <span>{audioNormWarning}</span>
+              </div>
+            {/if}
+          </div>
+        {/if}
       </div>
     {/if}
   </div>

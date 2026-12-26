@@ -1,7 +1,7 @@
 use crate::category_normalizer::{normalize_category, LINK_ORIGIN_AUTO_EXACT};
 use crate::channel_normalizer::normalize_channel;
 use crate::failover_ranker::{rank_candidates, FailoverCandidate};
-use crate::models::{ChannelFeedDto, ChannelItem, ProviderType};
+use crate::models::{ChannelAudioPrefs, ChannelFeedDto, ChannelItem, ProviderType};
 use crate::smart_collections::seed_builtin_collections;
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 pub const CATALOG_DB_FILENAME: &str = "catalog.db";
+pub const NORMALIZER_VERSION: i64 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChannelTelemetry {
@@ -106,6 +107,7 @@ impl CatalogDb {
         migrate_phase2_schema(&conn)?;
         migrate_channel_provider_scope_schema(&conn)?;
         migrate_category_unifier_schema(&conn)?;
+        migrate_audio_prefs_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         Ok(Self {
             path,
@@ -122,6 +124,7 @@ impl CatalogDb {
         migrate_phase2_schema(&conn)?;
         migrate_channel_provider_scope_schema(&conn)?;
         migrate_category_unifier_schema(&conn)?;
+        migrate_audio_prefs_schema(&conn)?;
         seed_builtin_collections(&conn)?;
         Ok(Self {
             path: PathBuf::from(":memory:"),
@@ -339,6 +342,30 @@ impl CatalogDb {
         })
         .await
     }
+
+    pub async fn renormalize_catalog_if_needed(&self) -> Result<bool, String> {
+        self.with_conn(renormalize_catalog_if_needed_sync).await
+    }
+
+    pub async fn get_channel_audio_prefs(
+        &self,
+        canonical_id: String,
+    ) -> Result<ChannelAudioPrefs, String> {
+        self.with_conn(move |conn| get_channel_audio_prefs_sync(conn, &canonical_id))
+            .await
+    }
+
+    pub async fn set_channel_audio_prefs(
+        &self,
+        canonical_id: String,
+        volume_offset: i32,
+        norm_override: Option<String>,
+    ) -> Result<ChannelAudioPrefs, String> {
+        self.with_conn(move |conn| {
+            set_channel_audio_prefs_sync(conn, &canonical_id, volume_offset, norm_override.as_deref())
+        })
+        .await
+    }
 }
 
 pub fn provider_type_str(provider_type: ProviderType) -> &'static str {
@@ -438,7 +465,12 @@ fn init_connection(conn: &Connection, expect_wal: bool) -> Result<(), String> {
 
 fn init_schema(conn: &Connection) -> Result<(), String> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS providers (
+        "CREATE TABLE IF NOT EXISTS catalog_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS providers (
             id TEXT PRIMARY KEY,
             name TEXT NOT NULL,
             provider_type TEXT NOT NULL,
@@ -1712,6 +1744,99 @@ pub fn migrate_category_unifier_schema(conn: &Connection) -> Result<(), String> 
     Ok(())
 }
 
+/// Idempotent migration adding per-channel audio normalization and volume offset columns
+/// to `canonical_channels` with CHECK constraints.
+pub fn migrate_audio_prefs_schema(conn: &Connection) -> Result<(), String> {
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "audio_volume_offset",
+        "INTEGER NOT NULL DEFAULT 0 CHECK (audio_volume_offset BETWEEN -30 AND 50)",
+    )?;
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "audio_norm_override",
+        "TEXT CHECK (audio_norm_override IS NULL OR audio_norm_override IN ('off', 'night', 'dialogue', 'loudnorm'))",
+    )?;
+    Ok(())
+}
+
+fn validate_channel_audio_norm_override(value: Option<&str>) -> Result<Option<&'static str>, String> {
+    match value.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some("off") => Ok(Some("off")),
+        Some("night") => Ok(Some("night")),
+        Some("dialogue") => Ok(Some("dialogue")),
+        Some("loudnorm") => Ok(Some("loudnorm")),
+        Some(other) => Err(format!(
+            "Invalid audio normalization preset '{other}': expected 'off', 'night', 'dialogue', or 'loudnorm'"
+        )),
+    }
+}
+
+pub fn get_channel_audio_prefs_sync(
+    conn: &Connection,
+    canonical_id: &str,
+) -> Result<ChannelAudioPrefs, String> {
+    let trimmed = canonical_id.trim();
+    if trimmed.is_empty() {
+        return Ok(ChannelAudioPrefs::default());
+    }
+    let row = conn
+        .query_row(
+            "SELECT audio_volume_offset, audio_norm_override
+             FROM canonical_channels
+             WHERE id = ?1",
+            params![trimmed],
+            |r| {
+                Ok(ChannelAudioPrefs {
+                    volume_offset: r.get(0)?,
+                    norm_override: r.get(1)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| format!("Failed to read audio prefs for '{trimmed}': {e}"))?;
+    Ok(row.unwrap_or_default())
+}
+
+pub fn set_channel_audio_prefs_sync(
+    conn: &Connection,
+    canonical_id: &str,
+    volume_offset: i32,
+    norm_override: Option<&str>,
+) -> Result<ChannelAudioPrefs, String> {
+    let trimmed = canonical_id.trim();
+    if trimmed.is_empty() {
+        return Err("canonical_id cannot be empty".to_string());
+    }
+    if !(-30..=50).contains(&volume_offset) {
+        return Err(format!(
+            "volume_offset {volume_offset} out of range: expected between -30 and 50"
+        ));
+    }
+    let validated_override = validate_channel_audio_norm_override(norm_override)?;
+    let now = Utc::now().timestamp();
+    let updated = conn
+        .execute(
+            "UPDATE canonical_channels
+             SET audio_volume_offset = ?1,
+                 audio_norm_override = ?2,
+                 updated_at = ?3
+             WHERE id = ?4",
+            params![volume_offset, validated_override, now, trimmed],
+        )
+        .map_err(|e| format!("Failed to update audio prefs for '{trimmed}': {e}"))?;
+    if updated == 0 {
+        return Err(format!("Canonical channel '{trimmed}' not found"));
+    }
+    Ok(ChannelAudioPrefs {
+        volume_offset,
+        norm_override: validated_override.map(str::to_string),
+    })
+}
+
 pub fn validate_category_scope(scope: &str) -> Result<&'static str, String> {
     match scope.trim() {
         "live" => Ok("live"),
@@ -2739,7 +2864,7 @@ pub fn upsert_live_channels_with_options_sync(
                     display_name = excluded.display_name,
                     normalized_name = excluded.normalized_name,
                     group_name = excluded.group_name,
-                    logo_url = excluded.logo_url,
+                    logo_url = COALESCE(NULLIF(TRIM(excluded.logo_url), ''), canonical_channels.logo_url),
                     digits_sig = excluded.digits_sig,
                     timeshift = excluded.timeshift,
                     lang_family = excluded.lang_family,
@@ -2759,7 +2884,7 @@ pub fn upsert_live_channels_with_options_sync(
                  ON CONFLICT(provider_id, remote_id) DO UPDATE SET
                     raw_name = excluded.raw_name,
                     group_name = excluded.group_name,
-                    logo_url = excluded.logo_url,
+                    logo_url = COALESCE(NULLIF(TRIM(excluded.logo_url), ''), provider_channels.logo_url),
                     cmd = excluded.cmd,
                     advertised_res = excluded.advertised_res,
                     has_catchup = excluded.has_catchup,
@@ -2934,6 +3059,133 @@ pub fn upsert_live_channels_with_options_sync(
     tx.commit()
         .map_err(|e| format!("Failed to commit channel upsert transaction: {e}"))?;
     Ok(count)
+}
+
+/// Re-normalizes all `provider_channels` and `canonical_channels` when the stored
+/// `normalizer_version` in `catalog_meta` is older than `NORMALIZER_VERSION`.
+/// Preserves manual merges (`canonical_channel_id`, `pinned_source_id`), `rejected` pairs,
+/// `logo_url`, `has_catchup`, and `probe_telemetry`.
+pub fn renormalize_catalog_if_needed_sync(conn: &mut Connection) -> Result<bool, String> {
+    let current_ver: i64 = conn
+        .query_row(
+            "SELECT value FROM catalog_meta WHERE key = 'normalizer_version'",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| format!("Failed to read normalizer_version from catalog_meta: {e}"))?
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+
+    if current_ver >= NORMALIZER_VERSION {
+        return Ok(false);
+    }
+
+    let now = Utc::now().timestamp();
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Failed to start catalog renormalization transaction: {e}"))?;
+
+    {
+        let mut pc_stmt = tx
+            .prepare("SELECT id, raw_name, group_name FROM provider_channels")
+            .map_err(|e| format!("Failed to prepare provider_channels renorm scan: {e}"))?;
+        let pc_rows: Vec<(String, String, String)> = pc_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Failed to scan provider_channels for renorm: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read provider_channel row for renorm: {e}"))?;
+        drop(pc_stmt);
+
+        let mut upd_pc = tx
+            .prepare_cached(
+                "UPDATE provider_channels
+                 SET normalized_name = ?1,
+                     tokens_json = ?2,
+                     digits_sig = ?3,
+                     timeshift = ?4,
+                     lang_family = ?5,
+                     region_tag = ?6,
+                     advertised_res = ?7,
+                     is_backup_tag = ?8,
+                     updated_at = ?9
+                 WHERE id = ?10",
+            )
+            .map_err(|e| format!("Failed to prepare provider_channels renorm update: {e}"))?;
+
+        for (id, raw_name, group_name) in pc_rows {
+            let norm = normalize_channel(&raw_name, &group_name);
+            let tokens_json =
+                serde_json::to_string(&norm.tokens).unwrap_or_else(|_| "[]".to_string());
+            let adv_res = norm.advertised_res.or_else(|| infer_advertised_res(&raw_name));
+            let is_backup = if norm.is_backup_tag { 1i64 } else { 0i64 };
+            upd_pc
+                .execute(params![
+                    norm.normalized_name,
+                    tokens_json,
+                    norm.digits_sig,
+                    norm.timeshift,
+                    norm.lang_family,
+                    norm.region_tag,
+                    adv_res,
+                    is_backup,
+                    now,
+                    id
+                ])
+                .map_err(|e| format!("Failed to update provider_channel '{id}' during renorm: {e}"))?;
+        }
+    }
+
+    {
+        let mut cc_stmt = tx
+            .prepare("SELECT id, display_name, COALESCE(group_name, '') FROM canonical_channels")
+            .map_err(|e| format!("Failed to prepare canonical_channels renorm scan: {e}"))?;
+        let cc_rows: Vec<(String, String, String)> = cc_stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .map_err(|e| format!("Failed to scan canonical_channels for renorm: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to read canonical_channel row for renorm: {e}"))?;
+        drop(cc_stmt);
+
+        let mut upd_cc = tx
+            .prepare_cached(
+                "UPDATE canonical_channels
+                 SET normalized_name = ?1,
+                     digits_sig = ?2,
+                     timeshift = ?3,
+                     lang_family = ?4,
+                     region_tag = ?5,
+                     updated_at = ?6
+                 WHERE id = ?7",
+            )
+            .map_err(|e| format!("Failed to prepare canonical_channels renorm update: {e}"))?;
+
+        for (id, display_name, group_name) in cc_rows {
+            let norm = normalize_channel(&display_name, &group_name);
+            upd_cc
+                .execute(params![
+                    norm.normalized_name,
+                    norm.digits_sig,
+                    norm.timeshift,
+                    norm.lang_family,
+                    norm.region_tag,
+                    now,
+                    id
+                ])
+                .map_err(|e| format!("Failed to update canonical_channel '{id}' during renorm: {e}"))?;
+        }
+    }
+
+    tx.execute(
+        "INSERT INTO catalog_meta (key, value) VALUES ('normalizer_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![NORMALIZER_VERSION.to_string()],
+    )
+    .map_err(|e| format!("Failed to persist normalizer_version: {e}"))?;
+
+    tx.commit()
+        .map_err(|e| format!("Failed to commit catalog renormalization transaction: {e}"))?;
+    Ok(true)
 }
 
 pub fn pin_canonical_source_sync(
@@ -3493,9 +3745,14 @@ pub fn collapse_channels_to_canonical_sync(
             }
         }
         let mut fallback = item.clone();
-        if fallback.canonical_id.is_none() {
-            fallback.canonical_id = Some(canonical_channel_id_for(provider_id, &fallback.id));
+        let fallback_cid = fallback
+            .canonical_id
+            .clone()
+            .unwrap_or_else(|| canonical_channel_id_for(provider_id, &fallback.id));
+        if !emitted_canon.insert(fallback_cid.clone()) {
+            continue;
         }
+        fallback.canonical_id = Some(fallback_cid);
         if fallback.feed_count == 0 {
             fallback.feed_count = 1;
         }
@@ -4803,5 +5060,221 @@ mod tests {
         assert_eq!(unmerged[0].feed_count, 1);
         assert_eq!(unmerged[0].best_resolution_label.as_deref(), Some("1080P50"));
         assert_eq!(unmerged[1].feed_count, 1);
+    }
+
+    #[test]
+    fn audio_prefs_migration_is_idempotent_and_enforces_checks() {
+        let conn = Connection::open_in_memory().expect("open in-memory db");
+        init_connection(&conn, false).unwrap();
+        init_schema(&conn).unwrap();
+        migrate_phase2_schema(&conn).unwrap();
+        migrate_channel_provider_scope_schema(&conn).unwrap();
+        migrate_category_unifier_schema(&conn).unwrap();
+
+        // Columns should not exist before audio prefs migration.
+        assert!(!table_has_column(&conn, "canonical_channels", "audio_volume_offset").unwrap());
+        assert!(!table_has_column(&conn, "canonical_channels", "audio_norm_override").unwrap());
+
+        // Run twice to verify idempotency.
+        migrate_audio_prefs_schema(&conn).unwrap();
+        migrate_audio_prefs_schema(&conn).unwrap();
+
+        assert!(table_has_column(&conn, "canonical_channels", "audio_volume_offset").unwrap());
+        assert!(table_has_column(&conn, "canonical_channels", "audio_norm_override").unwrap());
+
+        upsert_provider_sync(&conn, "p1", "Provider 1", "stalker", "a1").unwrap();
+        conn.execute(
+            "INSERT INTO canonical_channels (id, provider_id, display_name, normalized_name, created_at, updated_at)
+             VALUES ('canon1', 'p1', 'Test Ch', 'test ch', 100, 100)",
+            [],
+        )
+        .unwrap();
+
+        // Defaults read back cleanly.
+        let defaults = get_channel_audio_prefs_sync(&conn, "canon1").unwrap();
+        assert_eq!(defaults.volume_offset, 0);
+        assert_eq!(defaults.norm_override, None);
+
+        // Missing canonical_id falls back to defaults.
+        let missing = get_channel_audio_prefs_sync(&conn, "nonexistent").unwrap();
+        assert_eq!(missing.volume_offset, 0);
+        assert_eq!(missing.norm_override, None);
+
+        // CHECK constraints reject out-of-range offsets and invalid presets at SQLite level.
+        assert!(conn
+            .execute(
+                "UPDATE canonical_channels SET audio_volume_offset = -31 WHERE id = 'canon1'",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "UPDATE canonical_channels SET audio_volume_offset = 51 WHERE id = 'canon1'",
+                [],
+            )
+            .is_err());
+        assert!(conn
+            .execute(
+                "UPDATE canonical_channels SET audio_norm_override = 'volnorm' WHERE id = 'canon1'",
+                [],
+            )
+            .is_err());
+
+        // Valid boundaries and presets succeed.
+        let updated = set_channel_audio_prefs_sync(&conn, "canon1", 50, Some("night")).unwrap();
+        assert_eq!(updated.volume_offset, 50);
+        assert_eq!(updated.norm_override.as_deref(), Some("night"));
+
+        let updated = set_channel_audio_prefs_sync(&conn, "canon1", -30, None).unwrap();
+        assert_eq!(updated.volume_offset, -30);
+        assert_eq!(updated.norm_override, None);
+
+        // Rust-level validation rejects invalid inputs.
+        assert!(set_channel_audio_prefs_sync(&conn, "canon1", -31, None).is_err());
+        assert!(set_channel_audio_prefs_sync(&conn, "canon1", 51, None).is_err());
+        assert!(set_channel_audio_prefs_sync(&conn, "canon1", 0, Some("invalid")).is_err());
+    }
+
+    #[test]
+    fn four_feed_channel_across_categories_returns_one_row_merged_and_four_unmerged() {
+        let db = CatalogDb::open_in_memory().expect("open in-memory db");
+        let mut conn = db.conn.lock().unwrap();
+
+        upsert_provider_sync(&conn, "p1", "Provider One", "stalker", "acct-1").unwrap();
+
+        // 4 feeds for the same channel spanning 2 raw categories with mixed catchup.
+        let make_ch = |id: &str, num: &str, name: &str, cat_id: &str, catchup: bool| ChannelItem {
+            id: id.to_string(),
+            number: num.to_string(),
+            name: name.to_string(),
+            logo: None,
+            category_id: cat_id.to_string(),
+            cmd: format!("ffmpeg http://example.com/live/{id}.ts"),
+            has_archive: catchup,
+            archive_duration_hours: if catchup { Some(72) } else { None },
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+
+        let f1 = make_ch("14", "14", "BE| RTL TVI HEVC", "cat_hevc", true);
+        let f2 = make_ch("15", "15", "BE| RTL TVI FHD", "cat_gen", false);
+        let f3 = make_ch("16", "16", "BE| RTL TVI HD", "cat_gen", true);
+        let f4 = make_ch("17", "17", "BE| RTL TVI SD", "cat_sd", false);
+        let all_raw = vec![f1.clone(), f2.clone(), f3.clone(), f4.clone()];
+
+        let pairs = vec![
+            (f1.clone(), "BE | HEVC".to_string()),
+            (f2.clone(), "BE | GENERAL".to_string()),
+            (f3.clone(), "BE | GENERAL".to_string()),
+            (f4.clone(), "BE | SD".to_string()),
+        ];
+
+        upsert_live_channels_with_options_sync(&mut conn, "p1", &pairs, true, true).unwrap();
+
+        // Merge all 4 feeds under one canonical channel (non-destructive).
+        let canon_id = canonical_channel_id_for("p1", "14");
+        for rid in ["15", "16", "17"] {
+            let pc_id = provider_channel_id_for("p1", rid);
+            conn.execute(
+                "UPDATE provider_channels SET canonical_channel_id = ?1 WHERE id = ?2",
+                params![canon_id, pc_id],
+            )
+            .unwrap();
+        }
+
+        // Insert mixed probe_telemetry for feeds.
+        conn.execute(
+            "INSERT INTO probe_telemetry (provider_channel_id, status, width, height, fps, source)
+             VALUES (?1, 'alive', 1920, 1080, 50.0, 'probe')",
+            params![provider_channel_id_for("p1", "14")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO probe_telemetry (provider_channel_id, status, width, height, fps, source)
+             VALUES (?1, 'alive', 1280, 720, 25.0, 'probe')",
+            params![provider_channel_id_for("p1", "16")],
+        )
+        .unwrap();
+
+        // Create a single unified canonical category and link all 3 raw groups to it.
+        conn.execute(
+            "INSERT INTO canonical_categories
+                (provider_id, scope, display_name, normalized_key, sort_order, hidden, is_custom)
+             VALUES ('p1', 'live', 'BE | Unified', 'be_unified', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let unified_cat_id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE provider_categories SET canonical_category_id = ?1 WHERE provider_id = 'p1' AND scope = 'live'",
+            params![unified_cat_id],
+        )
+        .unwrap();
+
+        // 1. Unified category query
+        let unified_on =
+            get_channels_for_canonical_category_with_mode_sync(&conn, unified_cat_id, true).unwrap();
+        assert_eq!(unified_on.len(), 1, "Unified ON must return strictly 1 row");
+        assert_eq!(unified_on[0].feed_count, 4);
+        assert!(unified_on[0].has_archive, "Aggregated catch-up must be true");
+        assert_eq!(unified_on[0].canonical_id.as_deref(), Some(canon_id.as_str()));
+
+        let unified_off =
+            get_channels_for_canonical_category_with_mode_sync(&conn, unified_cat_id, false).unwrap();
+        assert_eq!(unified_off.len(), 4, "Unified OFF must return 4 distinct rows");
+        let off_ids: HashSet<String> = unified_off.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(off_ids.len(), 4, "Each unmerged row must have a unique remote id");
+        for row in &unified_off {
+            assert_eq!(row.feed_count, 1);
+            assert_eq!(row.feeds.len(), 1);
+        }
+
+        // 2. All Channels query (collapse vs unmerged enrich)
+        let all_on = collapse_channels_to_canonical_sync(&conn, "p1", &all_raw).unwrap();
+        assert_eq!(all_on.len(), 1, "All Channels ON must return strictly 1 row");
+        assert_eq!(all_on[0].feed_count, 4);
+        assert!(all_on[0].has_archive);
+
+        let all_off = enrich_unmerged_channels_sync(&conn, "p1", &all_raw).unwrap();
+        assert_eq!(all_off.len(), 4, "All Channels OFF must return 4 distinct rows");
+        let all_off_ids: HashSet<String> = all_off.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(all_off_ids.len(), 4);
+
+        // 3. By Provider category query (e.g. BE | GENERAL which holds feeds 15 and 16)
+        let by_prov_raw: Vec<ChannelItem> = all_raw
+            .iter()
+            .filter(|c| c.category_id == "cat_gen")
+            .cloned()
+            .collect();
+        let by_prov_on = collapse_channels_to_canonical_sync(&conn, "p1", &by_prov_raw).unwrap();
+        assert_eq!(by_prov_on.len(), 1, "By Provider ON must return strictly 1 collapsed row");
+        assert_eq!(by_prov_on[0].feed_count, 4);
+
+        let by_prov_off = enrich_unmerged_channels_sync(&conn, "p1", &by_prov_raw).unwrap();
+        assert_eq!(by_prov_off.len(), 2, "By Provider OFF must return both distinct rows in that category");
+
+        // 4. Search query ("rtl tvi")
+        let search_raw: Vec<ChannelItem> = all_raw
+            .iter()
+            .filter(|c| c.name.to_lowercase().contains("rtl tvi"))
+            .cloned()
+            .collect();
+        let search_on = collapse_channels_to_canonical_sync(&conn, "p1", &search_raw).unwrap();
+        assert_eq!(search_on.len(), 1, "Search ON must return strictly 1 row");
+        assert_eq!(search_on[0].feed_count, 4);
+
+        let search_off = enrich_unmerged_channels_sync(&conn, "p1", &search_raw).unwrap();
+        assert_eq!(search_off.len(), 4, "Search OFF must return 4 distinct rows");
+
+        // 5. Duplicate raw rows passed into collapse must never emit twice (including fallback path).
+        let mut with_dup = all_raw.clone();
+        with_dup.push(make_ch("999", "999", "Unindexed", "cat_x", false));
+        with_dup.push(make_ch("999", "999", "Unindexed", "cat_x", false));
+        let deduped = collapse_channels_to_canonical_sync(&conn, "p1", &with_dup).unwrap();
+        assert_eq!(deduped.len(), 2, "1 merged canonical + 1 unique unindexed fallback");
     }
 }

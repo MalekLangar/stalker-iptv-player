@@ -6,6 +6,7 @@
     itemHeight: number;
     overscan?: number;
     getItem: (index: number) => T | undefined;
+    getKey?: (item: T | undefined, index: number) => string | number;
     onRangeChange?: (startIndex: number, endIndex: number) => void;
     onNearEnd?: () => void;
     row: Snippet<[item: T | undefined, index: number]>;
@@ -16,6 +17,7 @@
     itemHeight,
     overscan = 4,
     getItem,
+    getKey,
     onRangeChange,
     onNearEnd,
     row,
@@ -92,7 +94,7 @@
   class="relative h-full min-h-0 w-full overflow-y-auto overflow-x-hidden overscroll-contain"
 >
   <div style="height: {totalHeight}px; position: relative; width: 100%;">
-    {#each visibleIndices as idx (idx)}
+    {#each visibleIndices as idx (getKey ? getKey(getItem(idx), idx) : idx)}
       <div
         style="position: absolute; top: {idx * itemHeight}px; left: 0; right: 0; height: {itemHeight}px;"
       >

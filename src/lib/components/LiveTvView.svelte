@@ -33,6 +33,14 @@
     pruneSlotMap,
     trackThumbnailUrl,
   } from '../api';
+  import {
+    canonicalIdFor as canonicalIdOf,
+    channelIdentityKey,
+    dedupeChannelRows,
+    isChannelRowActive,
+    isChannelRowSelected,
+    providerChannelIdFor,
+  } from '../channelIdentity';
   import type {
     AppSettings,
     CategoryItem,
@@ -135,10 +143,24 @@
   let loadingPage = $state(false);
   let requestId = 0;
   const hydratingPages = new Set<number>();
+  const seenChannelKeys = new Set<string>();
+  let lastMergingEnabled = untrack(() => channelMergingEnabled);
 
   let selectedChannel: ChannelItem | null = $state(null);
   let selectedEpg: ChannelEpgSummary | null = $state(null);
   let batchEpg: Record<string, ChannelEpgSummary> = $state({});
+  let brokenLogoUrls: Record<string, boolean> = $state({});
+
+  function getDisplayLogoUrl(url: string | null | undefined): string | null {
+    if (!url || brokenLogoUrls[url]) return null;
+    return trackThumbnailUrl(url);
+  }
+
+  function handleLogoError(url: string | null | undefined) {
+    if (!url) return;
+    markImageFailed(url);
+    brokenLogoUrls = { ...brokenLogoUrls, [url]: true };
+  }
   let loadingEpg = $state(false);
   let nowTick = $state(Math.floor(Date.now() / 1000));
 
@@ -188,8 +210,26 @@
   let allPortals = $derived(portals && portals.length > 0 ? portals : [portal]);
 
   function canonicalIdFor(ch: ChannelItem | null | undefined): string {
-    if (!ch) return '';
-    return ch.canonical_id ?? `${portal.id}::${ch.id}`;
+    return canonicalIdOf(ch, portal.id);
+  }
+
+  function warnDuplicateBatch(source: string, dupKeys: string[]) {
+    if (import.meta.env.DEV && dupKeys.length > 0) {
+      console.warn(
+        `[LiveTvView] Duplicate channel IDs arrived from IPC (${source}, merging=${channelMergingEnabled}):`,
+        dupKeys
+      );
+    }
+  }
+
+  function registerUniqueRows(
+    rows: ChannelItem[],
+    source: string,
+    existingKeys?: Set<string>
+  ): ChannelItem[] {
+    const res = dedupeChannelRows(rows, portal.id, channelMergingEnabled, existingKeys);
+    warnDuplicateBatch(source, res.duplicateKeysInBatch);
+    return res.items;
   }
 
   function feedCountFor(ch: ChannelItem): number {
@@ -224,6 +264,7 @@
 
   function isChannelFavorite(ch: ChannelItem): boolean {
     if (favoriteIds.has(ch.id)) return true;
+    if (!channelMergingEnabled) return false;
     const cid = canonicalIdFor(ch);
     if (cid && favoriteIds.has(cid)) return true;
     if (ch.feeds && ch.feeds.some((f) => favoriteIds.has(f.remote_id))) return true;
@@ -253,6 +294,48 @@
       });
     }
   });
+
+  // Immediately clear stale cached rows and reload when channel_merging_enabled toggles externally
+  // (e.g. from SettingsView) so old-mode rows never linger or render with mismatched keys.
+  $effect(() => {
+    const enabled = channelMergingEnabled;
+    if (enabled === lastMergingEnabled) return;
+    lastMergingEnabled = enabled;
+    untrack(() => {
+      ++requestId;
+      resetListState();
+      if (activeLiveChannel) {
+        miniPlayerTitle = formatPlayerHeader(
+          activeCanonicalName || activeLiveChannel.name,
+          enabled ? activeFeeds : [],
+          activeFeedProviderChannelId
+        );
+      }
+      void reloadCurrentChannelView();
+    });
+  });
+
+  async function reloadCurrentChannelView() {
+    if (favoritesOnly) {
+      await loadFavoritesList();
+      return;
+    }
+    if (activeSmartCollectionId) {
+      const col = smartCollections.find((c) => c.id === activeSmartCollectionId);
+      if (col) {
+        await evaluateAndPopulateSmartCollection(col);
+        return;
+      }
+    }
+    if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
+      const cat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
+      if (cat) {
+        await selectUnifiedCategory(cat);
+        return;
+      }
+    }
+    await resetAndLoad(selectedCategoryId, debouncedSearch);
+  }
 
   void listen<ChannelTelemetry>('catalog://telemetry-updated', (event) => {
     const t = event.payload;
@@ -605,6 +688,10 @@
   }
 
   async function handleToggleChannelMerging(enabled: boolean) {
+    // Clear stale cached rows immediately before switching modes.
+    lastMergingEnabled = enabled;
+    ++requestId;
+    resetListState();
     const updated = await api.setGroupingSettings({ channelMergingEnabled: enabled });
     const full = await api.getPersistedState().catch(() => null);
     if (full) {
@@ -626,16 +713,14 @@
         activeFeedProviderChannelId
       );
     }
-    if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
-      const cat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
-      if (cat) await selectUnifiedCategory(cat);
-    } else if (!favoritesOnly && !activeSmartCollectionId) {
-      await resetAndLoad(selectedCategoryId, debouncedSearch);
-    }
+    await reloadCurrentChannelView();
   }
 
   async function handleUnmergeAllChannels(_summary: UnmergeSummary) {
     skipNextDupCloseReload = true;
+    lastMergingEnabled = false;
+    ++requestId;
+    resetListState();
     const full = await api.getPersistedState().catch(() => null);
     if (full) {
       onSettingsUpdated?.({
@@ -655,12 +740,7 @@
       miniPlayerTitle = displayNum ? `${displayNum} - ${cleanName}` : cleanName;
     }
 
-    if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
-      const cat = unifiedCategories.find((c) => c.id === selectedUnifiedCategoryId);
-      if (cat) await selectUnifiedCategory(cat);
-    } else if (!favoritesOnly && !activeSmartCollectionId) {
-      await resetAndLoad(selectedCategoryId, debouncedSearch);
-    }
+    await reloadCurrentChannelView();
   }
 
   async function handleUnmergeAllCategories(_summary: UnmergeSummary) {
@@ -703,20 +783,23 @@
       ) {
         return;
       }
+      const uniqueRows = registerUniqueRows(rows, 'list_unified_category_channels');
       const nextSlots: Record<number, ChannelItem> = {};
-      rows.forEach((ch, idx) => {
+      uniqueRows.forEach((ch, idx) => {
         nextSlots[idx] = ch;
+        const k = channelIdentityKey(ch, portal.id, channelMergingEnabled);
+        if (k) seenChannelKeys.add(k);
       });
       channelSlots = nextSlots;
-      loadedCount = rows.length;
-      totalChannels = rows.length;
+      loadedCount = uniqueRows.length;
+      totalChannels = uniqueRows.length;
       hasMore = false;
       virtualListRef?.scrollToTop();
-      if (rows.length > 0 && !selectedChannel) {
-        selectChannel(rows[0]);
+      if (uniqueRows.length > 0 && !selectedChannel) {
+        selectChannel(uniqueRows[0]);
       }
-      void refreshTelemetryForIds(rows.map((item) => item.id));
-      scheduleVisibleEpg(0, Math.min(rows.length, 10));
+      void refreshTelemetryForIds(uniqueRows.map((item) => item.id));
+      scheduleVisibleEpg(0, Math.min(uniqueRows.length, 10));
     } catch (err) {
       if (seq === requestId && expectedModeSeq === modeRequestId) {
         const msg = String(err);
@@ -732,11 +815,13 @@
     channelSlots = {};
     pageRanges = [];
     hydratingPages.clear();
+    seenChannelKeys.clear();
     loadedCount = 0;
     totalChannels = 0;
     currentPage = 0;
     hasMore = true;
     loadingPage = false;
+    brokenLogoUrls = {};
   }
 
   async function resetAndLoad(catId: string, query: string) {
@@ -790,22 +875,33 @@
       const totalPages = Math.max(1, Math.ceil(res.total_items / Math.max(1, res.page_size)));
       hasMore = res.items.length > 0 && res.page < totalPages;
 
+      if (isReset) {
+        seenChannelKeys.clear();
+      }
+      const uniqueItems = registerUniqueRows(
+        res.items,
+        `get_live_channels_page(p=${res.page})`,
+        isReset ? undefined : seenChannelKeys
+      );
+
       const startOffset = isReset ? 0 : loadedCount;
       const nextSlots = isReset ? {} : { ...channelSlots };
-      res.items.forEach((item, idx) => {
+      uniqueItems.forEach((item, idx) => {
         nextSlots[startOffset + idx] = item;
+        const k = channelIdentityKey(item, portal.id, channelMergingEnabled);
+        if (k) seenChannelKeys.add(k);
       });
-      const endOffset = startOffset + res.items.length;
+      const endOffset = startOffset + uniqueItems.length;
       pageRanges = isReset
         ? [{ page: res.page, start: startOffset, end: endOffset }]
         : [...pageRanges, { page: res.page, start: startOffset, end: endOffset }];
       loadedCount = endOffset;
       channelSlots = pruneSlotMap(nextSlots, Math.max(0, endOffset - 1), 240);
 
-      if (!selectedChannel && res.items.length > 0) {
-        selectChannel(res.items[0]);
+      if (!selectedChannel && uniqueItems.length > 0) {
+        selectChannel(uniqueItems[0]);
       }
-      void refreshTelemetryForIds(res.items.map((item) => item.id));
+      void refreshTelemetryForIds(uniqueItems.map((item) => item.id));
       scheduleVisibleEpg(startOffset, Math.min(endOffset, startOffset + 10));
     } catch (err) {
       if (seq === requestId) {
@@ -860,7 +956,20 @@
         const range = pageRanges.find((r) => r.page === p);
         if (range) {
           const nextSlots = { ...channelSlots };
-          res.items.forEach((item, idx) => {
+          const existingOtherKeys = new Set<string>();
+          for (const [k, v] of Object.entries(nextSlots)) {
+            const idxNum = Number(k);
+            if (idxNum < range.start || idxNum >= range.end) {
+              const idKey = channelIdentityKey(v, portal.id, channelMergingEnabled);
+              if (idKey) existingOtherKeys.add(idKey);
+            }
+          }
+          const uniqueItems = registerUniqueRows(
+            res.items,
+            `hydrateMissingPages(p=${p})`,
+            existingOtherKeys
+          );
+          uniqueItems.forEach((item, idx) => {
             if (range.start + idx < range.end) {
               nextSlots[range.start + idx] = item;
             }
@@ -944,16 +1053,20 @@
       const fresh = await api.getCanonicalChannel(providerId, remoteId);
       if (!fresh) return null;
       const freshCid = canonicalIdFor(fresh);
+      const freshKey = channelMergingEnabled
+        ? freshCid
+        : providerChannelIdFor(fresh, providerId);
       const nextSlots = { ...channelSlots };
       let changed = false;
       for (const [k, v] of Object.entries(nextSlots)) {
-        if (canonicalIdFor(v) === freshCid) {
+        const slotKey = channelIdentityKey(v, portal.id, channelMergingEnabled);
+        if (slotKey === freshKey) {
           nextSlots[Number(k)] = { ...fresh, category_id: v.category_id };
           changed = true;
         }
       }
       if (changed) channelSlots = nextSlots;
-      if (selectedChannel && canonicalIdFor(selectedChannel) === freshCid) {
+      if (selectedChannel && channelIdentityKey(selectedChannel, portal.id, channelMergingEnabled) === freshKey) {
         selectedChannel = { ...fresh, category_id: selectedChannel.category_id };
       }
       if (activeCanonicalId === freshCid) {
@@ -1132,15 +1245,16 @@
   }
 
   function handleFav(ch: ChannelItem) {
-    // If any linked feed/canonical id is already favorited, toggle that exact favorite entry off cleanly.
+    // When merging is ON, match any linked feed/canonical id; when OFF, match strictly this row.
     const cid = canonicalIdFor(ch);
     const existing = favorites.find(
       (f) =>
         f.portal_id === portal.id &&
         f.kind === 'live' &&
         (f.item_id === ch.id ||
-          f.item_id === cid ||
-          Boolean(ch.feeds?.some((feed) => feed.remote_id === f.item_id)))
+          (channelMergingEnabled &&
+            (f.item_id === cid ||
+              Boolean(ch.feeds?.some((feed) => feed.remote_id === f.item_id)))))
     );
     if (existing) {
       onToggleFavorite(existing);
@@ -1231,18 +1345,7 @@
     } catch {}
   }
 
-  async function selectSmartCollection(col: SmartCollection) {
-    if (activeSmartCollectionId === col.id) {
-      activeSmartCollectionId = null;
-      await resetAndLoad(selectedCategoryId, debouncedSearch);
-      return;
-    }
-    favoritesOnly = false;
-    activeSmartCollectionId = col.id;
-    if (searchTimer) {
-      clearTimeout(searchTimer);
-      searchTimer = null;
-    }
+  async function evaluateAndPopulateSmartCollection(col: SmartCollection) {
     const seq = ++requestId;
     resetListState();
     loadingPage = true;
@@ -1253,12 +1356,12 @@
         limit: 200,
       });
       if (seq !== requestId) return;
-      const nextSlots: Record<number, ChannelItem> = {};
+      const mapped: ChannelItem[] = [];
       const nextTel: Record<string, ChannelTelemetry> = { ...telemetryByChannelId };
       rows.forEach((r, idx) => {
         const feedList = r.feeds ?? [];
         const feedCount = r.feed_count ?? (feedList.length || Math.max(1, r.linked_count));
-        nextSlots[idx] = {
+        mapped.push({
           id: r.remote_id,
           number: r.display_number || String(idx + 1),
           name: r.raw_name,
@@ -1273,7 +1376,7 @@
           feeds: feedList,
           best_resolution_label: r.best_resolution_label ?? null,
           best_is_fake_4k: r.is_fake_4k,
-        };
+        });
         if (r.status === 'alive' && r.height) {
           nextTel[r.remote_id] = {
             provider_channel_id: r.provider_channel_id,
@@ -1297,10 +1400,17 @@
           };
         }
       });
+      const uniqueRows = registerUniqueRows(mapped, 'evaluate_smart_collection');
+      const nextSlots: Record<number, ChannelItem> = {};
+      uniqueRows.forEach((ch, idx) => {
+        nextSlots[idx] = ch;
+        const k = channelIdentityKey(ch, portal.id, channelMergingEnabled);
+        if (k) seenChannelKeys.add(k);
+      });
       telemetryByChannelId = nextTel;
       channelSlots = nextSlots;
-      loadedCount = rows.length;
-      totalChannels = rows.length;
+      loadedCount = uniqueRows.length;
+      totalChannels = uniqueRows.length;
       hasMore = false;
       virtualListRef?.scrollToTop();
     } catch (err) {
@@ -1310,48 +1420,68 @@
     }
   }
 
-  async function toggleFavoritesFilter() {
-    favoritesOnly = !favoritesOnly;
-    activeSmartCollectionId = null;
-    if (favoritesOnly) {
-      const favs = favorites.filter((f) => f.portal_id === portal.id && f.kind === 'live');
-      const resolved = await Promise.all(
-        favs.map(async (f, idx) => {
+  async function selectSmartCollection(col: SmartCollection) {
+    if (activeSmartCollectionId === col.id) {
+      activeSmartCollectionId = null;
+      await resetAndLoad(selectedCategoryId, debouncedSearch);
+      return;
+    }
+    favoritesOnly = false;
+    activeSmartCollectionId = col.id;
+    if (searchTimer) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
+    await evaluateAndPopulateSmartCollection(col);
+  }
+
+  async function loadFavoritesList() {
+    const seq = ++requestId;
+    resetListState();
+    const favs = favorites.filter((f) => f.portal_id === portal.id && f.kind === 'live');
+    const resolved = await Promise.all(
+      favs.map(async (f, idx) => {
+        if (channelMergingEnabled) {
           const canon = await api.getCanonicalChannel(portal.id, f.item_id).catch(() => null);
           if (canon) {
             return { ...canon, category_id: f.category_id ?? '*' };
           }
-          return {
-            id: f.item_id,
-            number: f.extra ?? String(idx + 1),
-            name: f.title,
-            logo: f.poster,
-            category_id: f.category_id ?? '*',
-            cmd: f.cmd ?? '',
-            has_archive: false,
-            archive_duration_hours: null,
-            canonical_id: `${portal.id}::${f.item_id}`,
-            epg_id: null,
-            feed_count: 1,
-            feeds: [],
-          } as ChannelItem;
-        })
-      );
-      const dedup = new Map<string, ChannelItem>();
-      for (const ch of resolved) {
-        const cid = canonicalIdFor(ch);
-        if (!dedup.has(cid)) dedup.set(cid, ch);
-      }
-      const favChannels = Array.from(dedup.values());
-      resetListState();
-      const nextSlots: Record<number, ChannelItem> = {};
-      favChannels.forEach((ch, idx) => {
-        nextSlots[idx] = ch;
-      });
-      channelSlots = nextSlots;
-      loadedCount = favChannels.length;
-      totalChannels = favChannels.length;
-      hasMore = false;
+        }
+        return {
+          id: f.item_id,
+          number: f.extra ?? String(idx + 1),
+          name: f.title,
+          logo: f.poster,
+          category_id: f.category_id ?? '*',
+          cmd: f.cmd ?? '',
+          has_archive: false,
+          archive_duration_hours: null,
+          canonical_id: `${portal.id}::${f.item_id}`,
+          epg_id: null,
+          feed_count: 1,
+          feeds: [],
+        } as ChannelItem;
+      })
+    );
+    if (seq !== requestId) return;
+    const favChannels = registerUniqueRows(resolved, 'favorites');
+    const nextSlots: Record<number, ChannelItem> = {};
+    favChannels.forEach((ch, idx) => {
+      nextSlots[idx] = ch;
+      const k = channelIdentityKey(ch, portal.id, channelMergingEnabled);
+      if (k) seenChannelKeys.add(k);
+    });
+    channelSlots = nextSlots;
+    loadedCount = favChannels.length;
+    totalChannels = favChannels.length;
+    hasMore = false;
+  }
+
+  async function toggleFavoritesFilter() {
+    favoritesOnly = !favoritesOnly;
+    activeSmartCollectionId = null;
+    if (favoritesOnly) {
+      await loadFavoritesList();
     } else {
       resetAndLoad(selectedCategoryId, debouncedSearch);
     }
@@ -1633,16 +1763,28 @@
         itemHeight={64}
         overscan={4}
         getItem={(idx) => channelSlots[idx]}
+        getKey={(item, idx) =>
+          item ? channelIdentityKey(item, portal.id, channelMergingEnabled) : `__skeleton-${idx}`
+        }
         onRangeChange={handleRangeChange}
         onNearEnd={loadMore}
       >
         {#snippet row(ch, _idx)}
           {#if ch}
-            {@const rowCid = canonicalIdFor(ch)}
-            {@const isSelected = Boolean(selectedChannel) && canonicalIdFor(selectedChannel) === rowCid}
-            {@const isPlaying = Boolean(activeCanonicalId) && activeCanonicalId === rowCid}
+            {@const isSelected = isChannelRowSelected(ch, selectedChannel, portal.id, channelMergingEnabled)}
+            {@const isPlaying = isChannelRowActive(
+              ch,
+              {
+                canonicalId: activeCanonicalId,
+                providerChannelId: activeFeedProviderChannelId,
+                providerId: activeLiveProviderId,
+                remoteId: activeLiveChannel?.id ?? null,
+              },
+              portal.id,
+              channelMergingEnabled
+            )}
             {@const summary = batchEpg[ch.id]}
-            {@const logoUrl = trackThumbnailUrl(ch.logo)}
+            {@const logoUrl = getDisplayLogoUrl(ch.logo)}
             {@const resBadge = rowResBadgeFor(ch)}
             {@const feedCount = feedCountFor(ch)}
             <div
@@ -1673,10 +1815,7 @@
                     decoding="async"
                     referrerpolicy="no-referrer"
                     class="h-10 w-10 object-contain p-1"
-                    onerror={(e) => {
-                      markImageFailed(ch.logo);
-                      (e.currentTarget as HTMLImageElement).style.display = 'none';
-                    }}
+                    onerror={() => handleLogoError(ch.logo)}
                   />
                 {:else}
                   <Tv class="h-4 w-4 text-slate-500" />
@@ -1810,6 +1949,7 @@
           streamUrl={miniPlayerStreamUrl}
           backupUrls={miniPlayerBackupUrls}
           isLive={true}
+          canonicalId={activeCanonicalId}
           title={miniPlayerTitle}
           feeds={channelMergingEnabled ? activeFeeds : []}
           activeFeedId={activeFeedProviderChannelId}
@@ -1899,7 +2039,7 @@
     {/if}
 
     {#if selectedChannel}
-      {@const detailLogo = trackThumbnailUrl(selectedChannel.logo)}
+      {@const detailLogo = getDisplayLogoUrl(selectedChannel.logo)}
       {@const detailResBadge = rowResBadgeFor(selectedChannel)}
       {@const detailFeedCount = feedCountFor(selectedChannel)}
       <!-- Separate Live TV Channel Action Toolbar Container -->
@@ -1916,11 +2056,14 @@
                 decoding="async"
                 referrerpolicy="no-referrer"
                 class="h-12 w-12 shrink-0 rounded-xl bg-surface-800 object-contain p-1.5"
-                onerror={(e) => {
-                  markImageFailed(selectedChannel?.logo);
-                  (e.currentTarget as HTMLImageElement).style.display = 'none';
-                }}
+                onerror={() => handleLogoError(selectedChannel?.logo)}
               />
+            {:else}
+              <div
+                class="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-surface-800"
+              >
+                <Tv class="h-5 w-5 text-slate-500" />
+              </div>
             {/if}
             <div class="min-w-0">
               <div class="flex items-center gap-2 text-xs font-mono text-accent-400">

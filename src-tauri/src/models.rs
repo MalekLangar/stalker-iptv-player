@@ -163,6 +163,31 @@ fn default_true() -> bool {
     true
 }
 
+fn default_audio_norm_preset() -> String {
+    "off".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelAudioPrefs {
+    pub volume_offset: i32,
+    pub norm_override: Option<String>,
+}
+
+impl Default for ChannelAudioPrefs {
+    fn default() -> Self {
+        Self {
+            volume_offset: 0,
+            norm_override: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AudioSettingsDto {
+    pub audio_norm_preset: String,
+    pub audio_normalize_downmix: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub default_to_vlc: bool,
@@ -178,6 +203,10 @@ pub struct AppSettings {
     pub channel_merging_enabled: bool,
     #[serde(default = "default_true")]
     pub category_unification_enabled: bool,
+    #[serde(default = "default_audio_norm_preset")]
+    pub audio_norm_preset: String,
+    #[serde(default)]
+    pub audio_normalize_downmix: bool,
 }
 
 impl AppSettings {
@@ -208,6 +237,8 @@ impl Default for AppSettings {
             recordings_dir: None,
             channel_merging_enabled: true,
             category_unification_enabled: true,
+            audio_norm_preset: default_audio_norm_preset(),
+            audio_normalize_downmix: false,
         }
     }
 }

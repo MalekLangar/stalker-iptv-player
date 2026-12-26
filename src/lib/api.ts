@@ -1,9 +1,12 @@
 import { invoke } from '@tauri-apps/api/core';
 import type {
   AppSettings,
+  AudioNormPreset,
+  AudioSettingsDto,
   CategoryItem,
   CategoryPref,
   CategoryScope,
+  ChannelAudioPrefs,
   ChannelEpgSummary,
   ChannelItem,
   ChannelTelemetry,
@@ -41,11 +44,19 @@ import type {
 
 const MAX_THUMBNAIL_CACHE = 150;
 const MAX_FAILED_IMAGES = 500;
+const FAILED_IMAGE_TTL_MS = 60_000;
 const loadedThumbnails = new Set<string>();
-const failedImageUrls = new Set<string>();
+const failedImageUrls = new Map<string, number>();
 
 export function trackThumbnailUrl(url: string | null): string | null {
-  if (!url || failedImageUrls.has(url)) return null;
+  if (!url) return null;
+  const failedAt = failedImageUrls.get(url);
+  if (failedAt !== undefined) {
+    if (Date.now() - failedAt < FAILED_IMAGE_TTL_MS) {
+      return null;
+    }
+    failedImageUrls.delete(url);
+  }
   if (loadedThumbnails.has(url)) {
     loadedThumbnails.delete(url);
     loadedThumbnails.add(url);
@@ -62,10 +73,10 @@ export function trackThumbnailUrl(url: string | null): string | null {
 export function markImageFailed(url: string | null | undefined) {
   if (!url) return;
   if (failedImageUrls.size >= MAX_FAILED_IMAGES) {
-    const oldest = failedImageUrls.values().next().value;
+    const oldest = failedImageUrls.keys().next().value;
     if (oldest) failedImageUrls.delete(oldest);
   }
-  failedImageUrls.add(url);
+  failedImageUrls.set(url, Date.now());
   loadedThumbnails.delete(url);
 }
 
@@ -371,11 +382,17 @@ export const api = {
       completed: params.completed,
     }),
 
-  mpvPlay: (url: string, startSecs?: number, bounds?: MpvBounds) =>
+  mpvPlay: (
+    url: string,
+    startSecs?: number,
+    bounds?: MpvBounds,
+    canonicalId?: string | null
+  ) =>
     invoke<MpvPlaybackState>('mpv_play', {
       url,
       startSecs: startSecs ?? null,
       bounds: bounds ?? null,
+      canonicalId: canonicalId ?? null,
     }),
 
   mpvSwitchFeed: (params: {
@@ -384,6 +401,7 @@ export const api = {
     remoteId?: string | null;
     stopFirst?: boolean;
     delayMs?: number;
+    canonicalId?: string | null;
   }) =>
     invoke<MpvPlaybackState>('mpv_switch_feed', {
       url: params.url,
@@ -391,6 +409,7 @@ export const api = {
       remoteId: params.remoteId ?? null,
       stopFirst: params.stopFirst ?? null,
       delayMs: params.delayMs ?? null,
+      canonicalId: params.canonicalId ?? null,
     }),
 
   mpvPauseToggle: () => invoke<boolean>('mpv_pause_toggle'),
@@ -399,6 +418,39 @@ export const api = {
     invoke<void>('mpv_seek', { seconds, relative }),
 
   mpvSetVolume: (level: number) => invoke<number>('mpv_set_volume', { level }),
+
+  mpvApplyAudioSettings: (params: {
+    normPreset?: AudioNormPreset | null;
+    normalizeDownmix?: boolean | null;
+    volumeOffset?: number | null;
+  }) =>
+    invoke<MpvPlaybackState>('mpv_apply_audio_settings', {
+      normPreset: params.normPreset ?? null,
+      normalizeDownmix: params.normalizeDownmix ?? null,
+      volumeOffset: params.volumeOffset ?? null,
+    }),
+
+  getAudioSettings: () => invoke<AudioSettingsDto>('get_audio_settings'),
+
+  setAudioSettings: (audioNormPreset: AudioNormPreset, audioNormalizeDownmix: boolean) =>
+    invoke<AudioSettingsDto>('set_audio_settings', {
+      audioNormPreset,
+      audioNormalizeDownmix,
+    }),
+
+  getChannelAudioPrefs: (canonicalId: string) =>
+    invoke<ChannelAudioPrefs>('get_channel_audio_prefs', { canonicalId }),
+
+  setChannelAudioPrefs: (
+    canonicalId: string,
+    volumeOffset: number,
+    normOverride: AudioNormPreset | null
+  ) =>
+    invoke<ChannelAudioPrefs>('set_channel_audio_prefs', {
+      canonicalId,
+      volumeOffset,
+      normOverride,
+    }),
 
   mpvSetAudioTrack: (id: number) => invoke<void>('mpv_set_audio_track', { id }),
 

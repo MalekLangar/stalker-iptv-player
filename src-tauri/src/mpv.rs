@@ -59,6 +59,97 @@ pub struct MpvTrack {
     pub external: bool,
 }
 
+pub const AUDIO_NORM_FILTER_LABEL: &str = "sp_norm";
+pub const AUDIO_VOLUME_OFFSET_MIN: i32 = -30;
+pub const AUDIO_VOLUME_OFFSET_MAX: i32 = 50;
+pub const MPV_VOLUME_MAX: i64 = 150;
+
+pub fn validate_audio_norm_preset(preset: &str) -> Result<&'static str, String> {
+    match preset.trim() {
+        "off" => Ok("off"),
+        "night" => Ok("night"),
+        "dialogue" => Ok("dialogue"),
+        "loudnorm" => Ok("loudnorm"),
+        other => Err(format!(
+            "Invalid audio normalization preset '{other}': expected 'off', 'night', 'dialogue', or 'loudnorm'"
+        )),
+    }
+}
+
+pub fn resolve_audio_norm_preset(
+    global_preset: &str,
+    channel_override: Option<&str>,
+) -> &'static str {
+    if let Some(ov) = channel_override {
+        if let Ok(valid) = validate_audio_norm_preset(ov) {
+            return valid;
+        }
+    }
+    validate_audio_norm_preset(global_preset).unwrap_or("off")
+}
+
+pub fn compute_effective_volume(base_volume: f64, channel_offset: i32) -> f64 {
+    let base = if base_volume.is_finite() {
+        base_volume.clamp(0.0, 100.0)
+    } else {
+        100.0
+    };
+    let offset = channel_offset.clamp(AUDIO_VOLUME_OFFSET_MIN, AUDIO_VOLUME_OFFSET_MAX) as f64;
+    (base + offset).clamp(0.0, MPV_VOLUME_MAX as f64)
+}
+
+/// Builds the exact `libmpv` `af` command directive using the named label `@sp_norm`
+/// so toggling or switching presets never wipes unrelated audio filters.
+pub fn build_audio_norm_af_command(preset: &str) -> Result<Vec<String>, String> {
+    let valid = validate_audio_norm_preset(preset)?;
+    let label = format!("@{AUDIO_NORM_FILTER_LABEL}");
+    let args = match valid {
+        "off" => vec!["af".to_string(), "remove".to_string(), label],
+        "night" => vec![
+            "af".to_string(),
+            "add".to_string(),
+            format!("{label}:lavfi=[dynaudnorm=f=150:g=15:p=0.95]"),
+        ],
+        "dialogue" => vec![
+            "af".to_string(),
+            "add".to_string(),
+            format!("{label}:lavfi=[speechnorm]"),
+        ],
+        "loudnorm" => vec![
+            "af".to_string(),
+            "add".to_string(),
+            format!("{label}:lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]"),
+        ],
+        _ => unreachable!(),
+    };
+    Ok(args)
+}
+
+#[derive(Debug, Clone)]
+struct AudioRuntimeState {
+    base_volume: f64,
+    channel_volume_offset: i32,
+    audio_norm_preset: String,
+    audio_normalize_downmix: bool,
+    audio_norm_warning: Option<String>,
+    active_canonical_id: Option<String>,
+    active_norm_override: Option<String>,
+}
+
+impl Default for AudioRuntimeState {
+    fn default() -> Self {
+        Self {
+            base_volume: 100.0,
+            channel_volume_offset: 0,
+            audio_norm_preset: "off".to_string(),
+            audio_normalize_downmix: false,
+            audio_norm_warning: None,
+            active_canonical_id: None,
+            active_norm_override: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MpvPlaybackState {
     pub available: bool,
@@ -69,6 +160,16 @@ pub struct MpvPlaybackState {
     pub position_secs: f64,
     pub duration_secs: f64,
     pub volume: f64,
+    #[serde(default = "default_base_volume")]
+    pub base_volume: f64,
+    #[serde(default)]
+    pub channel_volume_offset: i32,
+    #[serde(default = "default_norm_preset")]
+    pub audio_norm_preset: String,
+    #[serde(default)]
+    pub audio_normalize_downmix: bool,
+    #[serde(default)]
+    pub audio_norm_warning: Option<String>,
     pub audio_track_id: Option<i64>,
     pub subtitle_track_id: Option<i64>,
     pub audio_tracks: Vec<MpvTrack>,
@@ -77,6 +178,14 @@ pub struct MpvPlaybackState {
     pub video_height: Option<i64>,
     pub hwdec_current: Option<String>,
     pub error: Option<String>,
+}
+
+fn default_base_volume() -> f64 {
+    100.0
+}
+
+fn default_norm_preset() -> String {
+    "off".to_string()
 }
 
 impl Default for MpvPlaybackState {
@@ -90,6 +199,11 @@ impl Default for MpvPlaybackState {
             position_secs: 0.0,
             duration_secs: 0.0,
             volume: 100.0,
+            base_volume: 100.0,
+            channel_volume_offset: 0,
+            audio_norm_preset: "off".to_string(),
+            audio_normalize_downmix: false,
+            audio_norm_warning: None,
             audio_track_id: None,
             subtitle_track_id: None,
             audio_tracks: Vec::new(),
@@ -653,6 +767,61 @@ impl MpvInstance {
         })
     }
 
+    fn apply_audio_norm_filter(&self, preset: &str) -> Option<String> {
+        let valid = match validate_audio_norm_preset(preset) {
+            Ok(p) => p,
+            Err(err) => {
+                eprintln!("[mpv] {err}");
+                return Some(err);
+            }
+        };
+
+        // Always remove our named label first so switching presets is idempotent
+        // and unrelated audio filters remain untouched.
+        let remove_label = format!("@{AUDIO_NORM_FILTER_LABEL}");
+        let _ = self.command(&["af", "remove", &remove_label]);
+
+        if valid == "off" {
+            return None;
+        }
+
+        let cmd = match build_audio_norm_af_command(valid) {
+            Ok(c) => c,
+            Err(err) => {
+                eprintln!("[mpv] {err}");
+                return Some(err);
+            }
+        };
+        let refs: Vec<&str> = cmd.iter().map(String::as_str).collect();
+        if let Err(err) = self.command(&refs) {
+            let warning = format!(
+                "Audio normalization preset '{valid}' was rejected by this system's libmpv build ({err}). Playback continues without normalization."
+            );
+            eprintln!("[mpv] {warning}");
+            return Some(warning);
+        }
+        None
+    }
+
+    fn apply_audio_runtime(
+        &self,
+        preset: &str,
+        normalize_downmix: bool,
+        base_volume: f64,
+        channel_offset: i32,
+    ) -> Option<String> {
+        let downmix_val = if normalize_downmix { "yes" } else { "no" };
+        if let Err(err) = self.set_property_string("audio-normalize-downmix", downmix_val) {
+            eprintln!("[mpv] Failed to set audio-normalize-downmix={downmix_val}: {err}");
+        }
+        let warning = self.apply_audio_norm_filter(preset);
+        let effective = compute_effective_volume(base_volume, channel_offset);
+        if let Err(err) = self.set_property_f64("volume", effective) {
+            eprintln!("[mpv] Failed to set effective volume={effective}: {err}");
+        }
+        warning
+    }
+
     fn snapshot_state(&self) -> MpvPlaybackState {
         let idle = self.get_property_flag("idle-active").unwrap_or(true);
         let eof_reached = self.get_property_flag("eof-reached").unwrap_or(false);
@@ -683,6 +852,11 @@ impl MpvInstance {
             position_secs,
             duration_secs,
             volume,
+            base_volume: volume.clamp(0.0, 100.0),
+            channel_volume_offset: 0,
+            audio_norm_preset: "off".to_string(),
+            audio_normalize_downmix: false,
+            audio_norm_warning: None,
             audio_track_id,
             subtitle_track_id,
             audio_tracks,
@@ -698,6 +872,7 @@ impl MpvInstance {
 pub struct MpvManager {
     instance: Mutex<Option<Arc<MpvInstance>>>,
     latest_state: Arc<RwLock<MpvPlaybackState>>,
+    audio_runtime: Arc<Mutex<AudioRuntimeState>>,
     pending_resume_secs: Arc<Mutex<Option<f64>>>,
     probe_tracker: Arc<Mutex<PassiveProbeTracker>>,
     catalog_db: Arc<Mutex<Option<CatalogDb>>>,
@@ -729,6 +904,7 @@ impl MpvManager {
         Self {
             instance: Mutex::new(None),
             latest_state: Arc::new(RwLock::new(MpvPlaybackState::default())),
+            audio_runtime: Arc::new(Mutex::new(AudioRuntimeState::default())),
             pending_resume_secs: Arc::new(Mutex::new(None)),
             probe_tracker: Arc::new(Mutex::new(PassiveProbeTracker::default())),
             catalog_db: Arc::new(Mutex::new(None)),
@@ -736,6 +912,105 @@ impl MpvManager {
             child_hwnd: AtomicIsize::new(0),
             bounds: Mutex::new(None),
             visible: AtomicBool::new(false),
+        }
+    }
+
+    fn enrich_snapshot(&self, snapshot: &mut MpvPlaybackState) {
+        if let Ok(audio) = self.audio_runtime.lock() {
+            snapshot.base_volume = audio.base_volume;
+            snapshot.channel_volume_offset = audio.channel_volume_offset;
+            snapshot.audio_norm_preset = audio.audio_norm_preset.clone();
+            snapshot.audio_normalize_downmix = audio.audio_normalize_downmix;
+            snapshot.audio_norm_warning = audio.audio_norm_warning.clone();
+        }
+    }
+
+    pub fn active_canonical_id(&self) -> Option<String> {
+        self.audio_runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.active_canonical_id.clone())
+    }
+
+    pub async fn apply_channel_audio_live(
+        &self,
+        app: &AppHandle,
+        canonical_id: &str,
+        global_preset: &str,
+        normalize_downmix: bool,
+        volume_offset: i32,
+        norm_override: Option<&str>,
+    ) {
+        let matches_active = self
+            .audio_runtime
+            .lock()
+            .ok()
+            .and_then(|g| g.active_canonical_id.clone())
+            .as_deref()
+            == Some(canonical_id);
+        if !matches_active {
+            return;
+        }
+        let resolved_preset = resolve_audio_norm_preset(global_preset, norm_override);
+        let base_volume = {
+            if let Ok(mut audio) = self.audio_runtime.lock() {
+                audio.channel_volume_offset =
+                    volume_offset.clamp(AUDIO_VOLUME_OFFSET_MIN, AUDIO_VOLUME_OFFSET_MAX);
+                audio.audio_norm_preset = resolved_preset.to_string();
+                audio.active_norm_override = norm_override.map(str::to_string);
+                audio.audio_normalize_downmix = normalize_downmix;
+                audio.base_volume
+            } else {
+                100.0
+            }
+        };
+        if let Ok(instance) = self.get_active_instance() {
+            let warning = instance.apply_audio_runtime(
+                resolved_preset,
+                normalize_downmix,
+                base_volume,
+                volume_offset,
+            );
+            if let Ok(mut audio) = self.audio_runtime.lock() {
+                audio.audio_norm_warning = warning;
+            }
+            let _ = sync_and_emit_state(app, self, &instance).await;
+        }
+    }
+
+    pub async fn refresh_global_audio_live(
+        &self,
+        app: &AppHandle,
+        global_preset: &str,
+        normalize_downmix: bool,
+    ) {
+        let (base_volume, channel_offset, norm_override) = {
+            if let Ok(mut audio) = self.audio_runtime.lock() {
+                audio.audio_normalize_downmix = normalize_downmix;
+                let resolved =
+                    resolve_audio_norm_preset(global_preset, audio.active_norm_override.as_deref());
+                audio.audio_norm_preset = resolved.to_string();
+                (
+                    audio.base_volume,
+                    audio.channel_volume_offset,
+                    audio.active_norm_override.clone(),
+                )
+            } else {
+                return;
+            }
+        };
+        let resolved = resolve_audio_norm_preset(global_preset, norm_override.as_deref());
+        if let Ok(instance) = self.get_active_instance() {
+            let warning = instance.apply_audio_runtime(
+                resolved,
+                normalize_downmix,
+                base_volume,
+                channel_offset,
+            );
+            if let Ok(mut audio) = self.audio_runtime.lock() {
+                audio.audio_norm_warning = warning;
+            }
+            let _ = sync_and_emit_state(app, self, &instance).await;
         }
     }
 
@@ -800,6 +1075,7 @@ impl MpvManager {
         instance.set_option_string("cache", "yes")?;
         instance.set_option_string("demuxer-max-bytes", "64MiB")?;
         instance.set_option_string("demuxer-max-back-bytes", "16MiB")?;
+        instance.set_option_string("volume-max", &MPV_VOLUME_MAX.to_string())?;
         instance.set_option_string("user-agent", MAG_USER_AGENT)?;
 
         let init_rc = unsafe { (instance.api.mpv_initialize)(instance.handle) };
@@ -832,6 +1108,7 @@ impl MpvManager {
 
     fn spawn_event_loop(&self, app: AppHandle, instance: Arc<MpvInstance>) {
         let state_store = Arc::clone(&self.latest_state);
+        let audio_runtime = Arc::clone(&self.audio_runtime);
         let pending_resume = Arc::clone(&self.pending_resume_secs);
         let probe_tracker = Arc::clone(&self.probe_tracker);
         let catalog_db_slot = Arc::clone(&self.catalog_db);
@@ -859,6 +1136,13 @@ impl MpvManager {
                     }
 
                     let mut snapshot = instance.snapshot_state();
+                    if let Ok(audio) = audio_runtime.lock() {
+                        snapshot.base_volume = audio.base_volume;
+                        snapshot.channel_volume_offset = audio.channel_volume_offset;
+                        snapshot.audio_norm_preset = audio.audio_norm_preset.clone();
+                        snapshot.audio_normalize_downmix = audio.audio_normalize_downmix;
+                        snapshot.audio_norm_warning = audio.audio_norm_warning.clone();
+                    }
 
                     // Apply pending resume seek once file-loaded / playback-restart or stream duration is ready
                     if snapshot.active
@@ -1173,13 +1457,62 @@ async fn sync_and_emit_state(
     mpv: &MpvManager,
     instance: &MpvInstance,
 ) -> MpvPlaybackState {
-    let snapshot = instance.snapshot_state();
+    let mut snapshot = instance.snapshot_state();
+    mpv.enrich_snapshot(&mut snapshot);
     {
         let mut guard = mpv.latest_state.write().await;
         *guard = snapshot.clone();
     }
     let _ = app.emit("mpv://state", &snapshot);
     snapshot
+}
+
+async fn resolve_and_apply_audio_for_playback(
+    state: &AppState,
+    mpv: &MpvManager,
+    instance: &MpvInstance,
+    canonical_id: Option<&str>,
+) {
+    let (global_preset, normalize_downmix) = {
+        let store = state.store.read().await;
+        (
+            store.settings.audio_norm_preset.clone(),
+            store.settings.audio_normalize_downmix,
+        )
+    };
+    let channel_prefs = match canonical_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(cid) => state
+            .catalog_db
+            .get_channel_audio_prefs(cid.to_string())
+            .await
+            .unwrap_or_default(),
+        None => crate::models::ChannelAudioPrefs::default(),
+    };
+    let resolved_preset =
+        resolve_audio_norm_preset(&global_preset, channel_prefs.norm_override.as_deref());
+    let base_volume = mpv
+        .audio_runtime
+        .lock()
+        .ok()
+        .map(|g| g.base_volume)
+        .unwrap_or(100.0);
+    let warning = instance.apply_audio_runtime(
+        resolved_preset,
+        normalize_downmix,
+        base_volume,
+        channel_prefs.volume_offset,
+    );
+    if let Ok(mut audio) = mpv.audio_runtime.lock() {
+        audio.channel_volume_offset = channel_prefs.volume_offset;
+        audio.audio_norm_preset = resolved_preset.to_string();
+        audio.audio_normalize_downmix = normalize_downmix;
+        audio.audio_norm_warning = warning;
+        audio.active_canonical_id = canonical_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        audio.active_norm_override = channel_prefs.norm_override;
+    }
 }
 
 #[tauri::command]
@@ -1191,6 +1524,7 @@ pub async fn mpv_play(
     url: String,
     start_secs: Option<f64>,
     bounds: Option<MpvBounds>,
+    canonical_id: Option<String>,
 ) -> Result<MpvPlaybackState, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -1271,6 +1605,8 @@ pub async fn mpv_play(
         let _ = instance.set_property_string("start", "none");
     }
 
+    resolve_and_apply_audio_for_playback(&state, &mpv, &instance, canonical_id.as_deref()).await;
+
     instance.set_property_flag("pause", false)?;
     instance.command(&["loadfile", &validated_target, "replace"])?;
     let _ = instance.set_property_flag("pause", false);
@@ -1289,6 +1625,7 @@ pub async fn mpv_switch_feed(
     remote_id: Option<String>,
     stop_first: Option<bool>,
     delay_ms: Option<u64>,
+    canonical_id: Option<String>,
 ) -> Result<MpvPlaybackState, String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -1345,6 +1682,14 @@ pub async fn mpv_switch_feed(
     }
 
     let _ = instance.set_property_string("start", "none");
+    let effective_canonical = canonical_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| mpv.active_canonical_id());
+    resolve_and_apply_audio_for_playback(&state, &mpv, &instance, effective_canonical.as_deref())
+        .await;
     let _ = instance.set_property_flag("pause", false);
     instance.command(&["loadfile", &validated_target, "replace"])?;
     let _ = instance.set_property_flag("pause", false);
@@ -1399,12 +1744,79 @@ pub async fn mpv_set_volume(
     if !level.is_finite() {
         return Err("Volume level must be a finite number".to_string());
     }
-    let clamped = level.clamp(0.0, 150.0);
+    let base_clamped = level.clamp(0.0, 100.0);
+    let channel_offset = {
+        if let Ok(mut audio) = mpv.audio_runtime.lock() {
+            audio.base_volume = base_clamped;
+            audio.channel_volume_offset
+        } else {
+            0
+        }
+    };
+    let effective = compute_effective_volume(base_clamped, channel_offset);
     let instance = mpv.get_active_instance()?;
-    instance.set_property_f64("volume", clamped)?;
+    instance.set_property_f64("volume", effective)?;
 
     sync_and_emit_state(&app, &mpv, &instance).await;
-    Ok(clamped)
+    Ok(base_clamped)
+}
+
+#[tauri::command]
+pub async fn mpv_apply_audio_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mpv: State<'_, Arc<MpvManager>>,
+    norm_preset: Option<String>,
+    normalize_downmix: Option<bool>,
+    volume_offset: Option<i32>,
+) -> Result<MpvPlaybackState, String> {
+    let (global_preset, global_downmix) = {
+        let store = state.store.read().await;
+        (
+            store.settings.audio_norm_preset.clone(),
+            store.settings.audio_normalize_downmix,
+        )
+    };
+    let next_downmix = normalize_downmix.unwrap_or(global_downmix);
+    let (effective_preset, next_offset, base_volume) = {
+        let mut audio = mpv
+            .audio_runtime
+            .lock()
+            .map_err(|_| "MPV audio mutex poisoned".to_string())?;
+        let preset_str = match norm_preset.as_deref() {
+            Some(p) => validate_audio_norm_preset(p)?.to_string(),
+            None => resolve_audio_norm_preset(&global_preset, audio.active_norm_override.as_deref())
+                .to_string(),
+        };
+        if let Some(off) = volume_offset {
+            if !(AUDIO_VOLUME_OFFSET_MIN..=AUDIO_VOLUME_OFFSET_MAX).contains(&off) {
+                return Err(format!(
+                    "volume_offset {off} out of range: expected {AUDIO_VOLUME_OFFSET_MIN}..={AUDIO_VOLUME_OFFSET_MAX}"
+                ));
+            }
+            audio.channel_volume_offset = off;
+        }
+        audio.audio_norm_preset = preset_str.clone();
+        audio.audio_normalize_downmix = next_downmix;
+        (preset_str, audio.channel_volume_offset, audio.base_volume)
+    };
+
+    if let Ok(instance) = mpv.get_active_instance() {
+        let warning = instance.apply_audio_runtime(
+            &effective_preset,
+            next_downmix,
+            base_volume,
+            next_offset,
+        );
+        if let Ok(mut audio) = mpv.audio_runtime.lock() {
+            audio.audio_norm_warning = warning;
+        }
+        return Ok(sync_and_emit_state(&app, &mpv, &instance).await);
+    }
+
+    let mut state_snap = mpv.latest_state.read().await.clone();
+    mpv.enrich_snapshot(&mut state_snap);
+    Ok(state_snap)
 }
 
 #[tauri::command]
@@ -1481,7 +1893,8 @@ pub async fn mpv_stop(
 #[tauri::command]
 pub async fn mpv_get_state(mpv: State<'_, Arc<MpvManager>>) -> Result<MpvPlaybackState, String> {
     if let Ok(instance) = mpv.get_active_instance() {
-        let snapshot = instance.snapshot_state();
+        let mut snapshot = instance.snapshot_state();
+        mpv.enrich_snapshot(&mut snapshot);
         let mut guard = mpv.latest_state.write().await;
         *guard = snapshot.clone();
         return Ok(snapshot);
@@ -1637,5 +2050,55 @@ mod tests {
                 Some(1920)
             )
             .is_none());
+    }
+
+    #[test]
+    fn audio_norm_filter_builder_uses_named_label_and_no_volnorm() {
+        let off = build_audio_norm_af_command("off").unwrap();
+        assert_eq!(off, vec!["af", "remove", "@sp_norm"]);
+
+        let night = build_audio_norm_af_command("night").unwrap();
+        assert_eq!(
+            night,
+            vec!["af", "add", "@sp_norm:lavfi=[dynaudnorm=f=150:g=15:p=0.95]"]
+        );
+
+        let dialogue = build_audio_norm_af_command("dialogue").unwrap();
+        assert_eq!(dialogue, vec!["af", "add", "@sp_norm:lavfi=[speechnorm]"]);
+
+        let loudnorm = build_audio_norm_af_command("loudnorm").unwrap();
+        assert_eq!(
+            loudnorm,
+            vec!["af", "add", "@sp_norm:lavfi=[loudnorm=I=-16:TP=-1.5:LRA=11]"]
+        );
+
+        for directive in [off, night, dialogue, loudnorm] {
+            let joined = directive.join(" ");
+            assert!(joined.contains("@sp_norm"));
+            assert!(!joined.contains("volnorm"));
+        }
+
+        assert!(build_audio_norm_af_command("volnorm").is_err());
+        assert!(build_audio_norm_af_command("turbo").is_err());
+    }
+
+    #[test]
+    fn effective_volume_clamps_properly() {
+        assert_eq!(compute_effective_volume(100.0, 50), 150.0);
+        assert_eq!(compute_effective_volume(10.0, -30), 0.0);
+        assert_eq!(compute_effective_volume(80.0, 20), 100.0);
+        assert_eq!(compute_effective_volume(80.0, -15), 65.0);
+        assert_eq!(compute_effective_volume(120.0, 50), 150.0);
+        assert_eq!(compute_effective_volume(50.0, 999), 100.0);
+        assert_eq!(compute_effective_volume(50.0, -999), 20.0);
+    }
+
+    #[test]
+    fn audio_norm_preset_resolution_prefers_override_and_falls_back() {
+        assert_eq!(resolve_audio_norm_preset("night", None), "night");
+        assert_eq!(resolve_audio_norm_preset("off", Some("dialogue")), "dialogue");
+        assert_eq!(resolve_audio_norm_preset("loudnorm", Some("off")), "off");
+        assert_eq!(resolve_audio_norm_preset("night", Some("invalid")), "night");
+        assert_eq!(resolve_audio_norm_preset("invalid", None), "off");
     }
 }

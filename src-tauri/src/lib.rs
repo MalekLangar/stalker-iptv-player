@@ -71,6 +71,22 @@ pub fn run() {
             let catalog_db = catalog_db::CatalogDb::open_in_app_data_dir(&app_data_dir)
                 .expect("Failed to initialize catalog SQLite database");
 
+            let renorm_ran = tauri::async_runtime::block_on(
+                catalog_db.renormalize_catalog_if_needed(),
+            )
+            .unwrap_or(false);
+
+            if renorm_ran && initial_store.settings.channel_merging_enabled {
+                let db_for_match = catalog_db.clone();
+                tauri::async_runtime::spawn(async move {
+                    let _ = channel_matcher::run_channel_matching(
+                        &db_for_match,
+                        channel_matcher::MatcherConfig::default(),
+                    )
+                    .await;
+                });
+            }
+
             if initial_store.settings.category_unification_enabled {
                 let db_for_backfill = catalog_db.clone();
                 let _ = tauri::async_runtime::block_on(
@@ -160,6 +176,7 @@ pub fn run() {
             mpv::mpv_pause_toggle,
             mpv::mpv_seek,
             mpv::mpv_set_volume,
+            mpv::mpv_apply_audio_settings,
             mpv::mpv_set_audio_track,
             mpv::mpv_set_subtitle_track,
             mpv::mpv_load_subtitle,
@@ -167,6 +184,10 @@ pub fn run() {
             mpv::mpv_get_state,
             mpv::mpv_set_bounds,
             mpv::mpv_set_visible,
+            commands::get_audio_settings,
+            commands::set_audio_settings,
+            commands::get_channel_audio_prefs,
+            commands::set_channel_audio_prefs,
             commands::list_smart_collections,
             commands::save_smart_collection,
             commands::delete_smart_collection,

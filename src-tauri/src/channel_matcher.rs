@@ -320,43 +320,18 @@ struct PlannedAction {
 fn load_normalized_from_row(
     raw_name: String,
     group_name: String,
-    normalized_name: String,
-    tokens_json: String,
-    digits_sig: String,
-    timeshift: i32,
-    lang_family: String,
-    region_tag: Option<String>,
-    advertised_res: Option<i64>,
-    is_backup_tag: i64,
+    _normalized_name: String,
+    _tokens_json: String,
+    _digits_sig: String,
+    _timeshift: i32,
+    _lang_family: String,
+    _region_tag: Option<String>,
+    _advertised_res: Option<i64>,
+    _is_backup_tag: i64,
 ) -> NormalizedChannel {
-    if normalized_name.is_empty() {
-        return normalize_channel(&raw_name, &group_name);
-    }
-    let tokens: Vec<String> = serde_json::from_str(&tokens_json).unwrap_or_default();
-    if tokens.is_empty() {
-        return normalize_channel(&raw_name, &group_name);
-    }
-    let compact = tokens.join("");
-    let mut dedup: BTreeSet<String> = BTreeSet::new();
-    for t in &tokens {
-        dedup.insert(t.clone());
-    }
-    let sorted_tokens: Vec<String> = dedup.into_iter().collect();
-    let sorted_key = sorted_tokens.join(" ");
-    NormalizedChannel {
-        raw_name,
-        normalized_name,
-        tokens,
-        sorted_tokens,
-        sorted_key,
-        compact,
-        digits_sig,
-        timeshift,
-        lang_family,
-        region_tag,
-        advertised_res,
-        is_backup_tag: is_backup_tag != 0,
-    }
+    // Always re-normalize from raw_name/group_name during matching so stale pre-fix
+    // SQLite normalization columns never split otherwise identical channels.
+    normalize_channel(&raw_name, &group_name)
 }
 
 /// Runs bucketed matching inside `spawn_blocking` and applies auto-merges and candidate inserts.
@@ -1442,7 +1417,8 @@ pub fn get_canonical_sources_sync(
 mod tests {
     use super::*;
     use crate::catalog_db::{
-        provider_channel_id_for, upsert_live_channels_sync, upsert_provider_sync,
+        collapse_channels_to_canonical_sync, provider_channel_id_for, upsert_live_channels_sync,
+        upsert_live_channels_with_options_sync, upsert_provider_sync,
     };
     use crate::models::ChannelItem;
 
@@ -1712,6 +1688,177 @@ mod tests {
             })
             .await
             .unwrap();
+        });
+    }
+
+    #[test]
+    fn merges_be_la_une_fhd_hd_sd_with_mixed_metadata() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let db = CatalogDb::open_in_memory().expect("open in-memory db");
+            let items: Vec<(ChannelItem, String)> = vec![
+                (
+                    ChannelItem {
+                        id: "3".into(),
+                        number: "3".into(),
+                        name: "BE| LA UNE FHD".into(),
+                        logo: None,
+                        category_id: "cat-be".into(),
+                        cmd: "http://p1/3.ts".into(),
+                        has_archive: false,
+                        archive_duration_hours: None,
+                        canonical_id: None,
+                        epg_id: Some("laune.be".into()),
+                        feed_count: 1,
+                        feeds: Vec::new(),
+                        best_resolution_label: None,
+                        best_is_fake_4k: false,
+                    },
+                    "BELGIUM".into(),
+                ),
+                (
+                    ChannelItem {
+                        id: "4".into(),
+                        number: "4".into(),
+                        name: "BE| LA UNE HD".into(),
+                        logo: Some("https://img.example.com/la-une.png".into()),
+                        category_id: "cat-fr".into(),
+                        cmd: "http://p1/4.ts".into(),
+                        has_archive: true,
+                        archive_duration_hours: Some(48),
+                        canonical_id: None,
+                        epg_id: None,
+                        feed_count: 1,
+                        feeds: Vec::new(),
+                        best_resolution_label: None,
+                        best_is_fake_4k: false,
+                    },
+                    "BE| GENERAL".into(),
+                ),
+                (
+                    ChannelItem {
+                        id: "5".into(),
+                        number: "5".into(),
+                        name: "BE| LA UNE SD".into(),
+                        logo: Some("".into()),
+                        category_id: "cat-sd".into(),
+                        cmd: "http://p1/5.ts".into(),
+                        has_archive: false,
+                        archive_duration_hours: None,
+                        canonical_id: None,
+                        epg_id: None,
+                        feed_count: 1,
+                        feeds: Vec::new(),
+                        best_resolution_label: None,
+                        best_is_fake_4k: false,
+                    },
+                    "FRANCOPHONE".into(),
+                ),
+            ];
+
+            db.with_conn(move |conn| {
+                upsert_provider_sync(conn, "p1", "Provider 1", "stalker", "a1")?;
+                // Insert with auto_merge=false to simulate pre-existing split rows in SQLite.
+                upsert_live_channels_with_options_sync(conn, "p1", &items, false, false)?;
+                // Corrupt normalized_name on row 3 to simulate stale pre-fix DB rows.
+                conn.execute(
+                    "UPDATE provider_channels
+                     SET normalized_name = 'be la une fhd', lang_family = '', region_tag = NULL
+                     WHERE provider_id = 'p1' AND remote_id = '3'",
+                    [],
+                )
+                .map_err(|e| e.to_string())?;
+                // Attach probe telemetry to feed 4 to verify telemetry is preserved.
+                conn.execute(
+                    "INSERT INTO probe_telemetry
+                        (provider_channel_id, status, width, height, fps, source, last_probed_at, last_alive_at)
+                     VALUES (?1, 'alive', 1280, 720, 50.0, 'mpv_passive', 100, 100)",
+                    params![provider_channel_id_for("p1", "4")],
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+            let renorm = db.renormalize_catalog_if_needed().await.unwrap();
+            assert!(renorm, "expected initial normalizer version migration to run");
+
+            let summary = run_channel_matching(&db, MatcherConfig::default())
+                .await
+                .unwrap();
+            assert!(summary.auto_exact >= 2, "expected exact auto-merges, got {summary:?}");
+
+            let collapsed = db
+                .with_conn(|conn| {
+                    let probe_count: i64 = conn
+                        .query_row("SELECT COUNT(*) FROM probe_telemetry WHERE status = 'alive'", [], |r| r.get(0))
+                        .map_err(|e| e.to_string())?;
+                    assert_eq!(probe_count, 1, "probe_telemetry must be preserved");
+                    let raw = vec![
+                        ChannelItem {
+                            id: "3".into(),
+                            number: "3".into(),
+                            name: "BE| LA UNE FHD".into(),
+                            logo: None,
+                            category_id: "cat-be".into(),
+                            cmd: "http://p1/3.ts".into(),
+                            has_archive: false,
+                            archive_duration_hours: None,
+                            canonical_id: None,
+                            epg_id: Some("laune.be".into()),
+                            feed_count: 1,
+                            feeds: Vec::new(),
+                            best_resolution_label: None,
+                            best_is_fake_4k: false,
+                        },
+                        ChannelItem {
+                            id: "4".into(),
+                            number: "4".into(),
+                            name: "BE| LA UNE HD".into(),
+                            logo: Some("https://img.example.com/la-une.png".into()),
+                            category_id: "cat-fr".into(),
+                            cmd: "http://p1/4.ts".into(),
+                            has_archive: true,
+                            archive_duration_hours: Some(48),
+                            canonical_id: None,
+                            epg_id: None,
+                            feed_count: 1,
+                            feeds: Vec::new(),
+                            best_resolution_label: None,
+                            best_is_fake_4k: false,
+                        },
+                        ChannelItem {
+                            id: "5".into(),
+                            number: "5".into(),
+                            name: "BE| LA UNE SD".into(),
+                            logo: None,
+                            category_id: "cat-sd".into(),
+                            cmd: "http://p1/5.ts".into(),
+                            has_archive: false,
+                            archive_duration_hours: None,
+                            canonical_id: None,
+                            epg_id: None,
+                            feed_count: 1,
+                            feeds: Vec::new(),
+                            best_resolution_label: None,
+                            best_is_fake_4k: false,
+                        },
+                    ];
+                    collapse_channels_to_canonical_sync(conn, "p1", &raw)
+                })
+                .await
+                .unwrap();
+
+            assert_eq!(collapsed.len(), 1, "expected 1 collapsed row, got {collapsed:?}");
+            let row = &collapsed[0];
+            assert_eq!(row.feed_count, 3);
+            assert!(row.has_archive, "expected aggregated has_archive = true");
+            assert_eq!(
+                row.logo.as_deref(),
+                Some("https://img.example.com/la-une.png"),
+                "expected non-empty aggregated logo_url"
+            );
         });
     }
 

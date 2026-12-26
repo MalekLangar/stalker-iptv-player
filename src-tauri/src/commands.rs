@@ -20,12 +20,14 @@ use crate::smart_collections::{
 };
 use crate::m3u::{authenticate_m3u, fetch_xmltv_epg};
 use crate::models::{
-    AppSettings, CategoryItem, CategoryPref, ChannelEpgSummary, ChannelItem, ConnectionDiagnostic,
-    DiagnosticCheck, EpisodeItem, FavoriteItem, MediaItem, PagedChannelResponse,
-    PagedMediaResponse, PersistedStore, PersistedStoreDto, PlaybackResolution,
-    PortalDiagnosticsReport, PortalProfile, PortalProfileDto, ProviderType, RawEpgEvent,
-    RecordingEntry, SeasonItem, VlcStatus, WatchHistoryItem, WatchProgressEntry,
+    AppSettings, AudioSettingsDto, CategoryItem, CategoryPref, ChannelAudioPrefs,
+    ChannelEpgSummary, ChannelItem, ConnectionDiagnostic, DiagnosticCheck, EpisodeItem,
+    FavoriteItem, MediaItem, PagedChannelResponse, PagedMediaResponse, PersistedStore,
+    PersistedStoreDto, PlaybackResolution, PortalDiagnosticsReport, PortalProfile,
+    PortalProfileDto, ProviderType, RawEpgEvent, RecordingEntry, SeasonItem, VlcStatus,
+    WatchHistoryItem, WatchProgressEntry,
 };
+use crate::mpv::{validate_audio_norm_preset, MpvManager};
 use crate::proxy::build_proxied_stream_url;
 use crate::secrets::{
     delete_all_portal_secrets, hydrate_portal_secrets, set_portal_secret, SecretField,
@@ -601,6 +603,12 @@ async fn sync_and_collapse_page_items(
         .catalog_db
         .upsert_live_channels_with_options(pid, pairs, merge_enabled, cat_unify_enabled)
         .await;
+    if merge_enabled {
+        let db_bg = state.catalog_db.clone();
+        tauri::async_runtime::spawn(async move {
+            let _ = run_channel_matching(&db_bg, MatcherConfig::default()).await;
+        });
+    }
     state
         .catalog_db
         .with_conn(move |conn| {
@@ -1665,7 +1673,9 @@ pub async fn toggle_favorite(
 
 #[tauri::command]
 pub async fn update_app_settings(
+    app: AppHandle,
     state: State<'_, Arc<AppState>>,
+    mpv: State<'_, Arc<MpvManager>>,
     mut settings: AppSettings,
 ) -> Result<AppSettings, String> {
     if let Some(ref raw_vlc) = settings.vlc_custom_path {
@@ -1688,14 +1698,118 @@ pub async fn update_app_settings(
         }
     }
 
+    settings.audio_norm_preset = validate_audio_norm_preset(&settings.audio_norm_preset)?.to_string();
+
     let resolved = settings.resolved_default_player().to_string();
     settings.default_player = Some(resolved.clone());
     settings.default_to_vlc = resolved == "vlc";
 
+    let (norm_preset, norm_downmix) = (
+        settings.audio_norm_preset.clone(),
+        settings.audio_normalize_downmix,
+    );
+
     let mut store = state.store.write().await;
     store.settings = settings.clone();
     save_store(&state.store_path, &store)?;
+    drop(store);
+
+    mpv.refresh_global_audio_live(&app, &norm_preset, norm_downmix)
+        .await;
     Ok(settings)
+}
+
+#[tauri::command]
+pub async fn get_audio_settings(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AudioSettingsDto, String> {
+    let store = state.store.read().await;
+    Ok(AudioSettingsDto {
+        audio_norm_preset: validate_audio_norm_preset(&store.settings.audio_norm_preset)
+            .unwrap_or("off")
+            .to_string(),
+        audio_normalize_downmix: store.settings.audio_normalize_downmix,
+    })
+}
+
+#[tauri::command]
+pub async fn set_audio_settings(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mpv: State<'_, Arc<MpvManager>>,
+    audio_norm_preset: String,
+    audio_normalize_downmix: bool,
+) -> Result<AudioSettingsDto, String> {
+    let validated = validate_audio_norm_preset(&audio_norm_preset)?.to_string();
+    {
+        let mut store = state.store.write().await;
+        store.settings.audio_norm_preset = validated.clone();
+        store.settings.audio_normalize_downmix = audio_normalize_downmix;
+        save_store(&state.store_path, &store)?;
+    }
+    mpv.refresh_global_audio_live(&app, &validated, audio_normalize_downmix)
+        .await;
+    Ok(AudioSettingsDto {
+        audio_norm_preset: validated,
+        audio_normalize_downmix,
+    })
+}
+
+#[tauri::command]
+pub async fn get_channel_audio_prefs(
+    state: State<'_, Arc<AppState>>,
+    canonical_id: String,
+) -> Result<ChannelAudioPrefs, String> {
+    state.catalog_db.get_channel_audio_prefs(canonical_id).await
+}
+
+#[tauri::command]
+pub async fn set_channel_audio_prefs(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    mpv: State<'_, Arc<MpvManager>>,
+    canonical_id: String,
+    volume_offset: i32,
+    norm_override: Option<String>,
+) -> Result<ChannelAudioPrefs, String> {
+    if !(-30..=50).contains(&volume_offset) {
+        return Err(format!(
+            "volume_offset {volume_offset} out of range: expected between -30 and 50"
+        ));
+    }
+    let normalized_override = match norm_override
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some(p) => Some(validate_audio_norm_preset(p)?.to_string()),
+    };
+    let saved = state
+        .catalog_db
+        .set_channel_audio_prefs(
+            canonical_id.clone(),
+            volume_offset,
+            normalized_override.clone(),
+        )
+        .await?;
+    let (global_preset, normalize_downmix) = {
+        let store = state.store.read().await;
+        (
+            store.settings.audio_norm_preset.clone(),
+            store.settings.audio_normalize_downmix,
+        )
+    };
+    mpv.apply_channel_audio_live(
+        &app,
+        &canonical_id,
+        &global_preset,
+        normalize_downmix,
+        saved.volume_offset,
+        saved.norm_override.as_deref(),
+    )
+    .await;
+    Ok(saved)
 }
 
 #[tauri::command]

@@ -3,9 +3,9 @@
   import { getVersion } from '@tauri-apps/api/app';
   import { open as openDialog } from '@tauri-apps/plugin-dialog';
   import { check, type Update } from '@tauri-apps/plugin-updater';
-  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download, FolderOpen, Layers, GitMerge, Unlink2 } from 'lucide-svelte';
+  import { CheckCircle2, AlertCircle, RefreshCw, Clock, Tv, Lock, Disc, Download, FolderOpen, Layers, GitMerge, Unlink2, Volume2 } from 'lucide-svelte';
   import { api, formatOffsetLabel } from '../api';
-  import type { AppSettings, DefaultPlayer, PortalProfile, VlcStatus } from '../types';
+  import type { AppSettings, AudioNormPreset, DefaultPlayer, PortalProfile, VlcStatus } from '../types';
   import PinModal from './PinModal.svelte';
   import ConfirmDialog from './ConfirmDialog.svelte';
 
@@ -38,6 +38,9 @@
   let proxyVlcStreams = $state(true);
   let vlcCustomPath = $state('');
   let recordingsDir = $state('');
+  let audioNormPreset: AudioNormPreset = $state('off');
+  let audioNormalizeDownmix = $state(false);
+  let audioBusy = $state(false);
   let vlcStatus: VlcStatus | null = $state(null);
   let pinEnabled = $state(false);
   let pinModalOpen = $state(false);
@@ -61,6 +64,8 @@
     proxyVlcStreams = settings.proxy_vlc_streams ?? true;
     vlcCustomPath = settings.vlc_custom_path ?? '';
     recordingsDir = settings.recordings_dir ?? '';
+    audioNormPreset = settings.audio_norm_preset ?? 'off';
+    audioNormalizeDownmix = settings.audio_normalize_downmix ?? false;
   });
 
   onMount(async () => {
@@ -125,6 +130,8 @@
         recordings_dir: recordingsDir.trim() ? recordingsDir.trim() : null,
         channel_merging_enabled: settings.channel_merging_enabled ?? true,
         category_unification_enabled: settings.category_unification_enabled ?? true,
+        audio_norm_preset: audioNormPreset,
+        audio_normalize_downmix: audioNormalizeDownmix,
       });
       onSettingsUpdated(updated);
       vlcStatus = await api.checkVlcStatus();
@@ -144,6 +151,25 @@
       onNotify(`EPG offset updated to ${formatOffsetLabel(saved)}`);
     } catch (err) {
       onNotify(String(err), true);
+    }
+  }
+
+  async function updateAudioDefaults(nextPreset: AudioNormPreset, nextDownmix: boolean) {
+    audioBusy = true;
+    try {
+      const saved = await api.setAudioSettings(nextPreset, nextDownmix);
+      audioNormPreset = saved.audio_norm_preset;
+      audioNormalizeDownmix = saved.audio_normalize_downmix;
+      onSettingsUpdated({
+        ...settings,
+        audio_norm_preset: saved.audio_norm_preset,
+        audio_normalize_downmix: saved.audio_normalize_downmix,
+      });
+      onNotify('Audio normalization settings updated');
+    } catch (err) {
+      onNotify(String(err), true);
+    } finally {
+      audioBusy = false;
     }
   }
 
@@ -383,6 +409,63 @@
           {saving ? 'Saving...' : 'Save Playback Settings'}
         </button>
       </div>
+    </section>
+
+    <section class="rounded-2xl border border-surface-700 bg-surface-900 p-5 space-y-4">
+      <div class="flex items-center gap-2">
+        <Volume2 class="h-4 w-4 text-accent-400" />
+        <div>
+          <h2 class="text-sm font-bold text-white">Audio Normalization & Downmix</h2>
+          <p class="text-[11px] text-slate-400">
+            Global defaults for the built-in libmpv player. Individual Live TV channels can override these from the player bar.
+          </p>
+        </div>
+      </div>
+
+      <div class="rounded-xl border border-surface-800 bg-surface-850 p-3.5 space-y-2.5">
+        <label for="default-audio-norm" class="block text-xs font-semibold text-white">
+          Default Audio Normalization
+        </label>
+        <select
+          id="default-audio-norm"
+          disabled={audioBusy}
+          value={audioNormPreset}
+          onchange={(e) =>
+            updateAudioDefaults(
+              (e.currentTarget as HTMLSelectElement).value as AudioNormPreset,
+              audioNormalizeDownmix
+            )}
+          class="w-full rounded-lg border border-surface-700 bg-surface-900 px-3 py-2 text-xs text-slate-200 focus:border-accent-500 focus:outline-none disabled:opacity-50"
+        >
+          <option value="off">Off</option>
+          <option value="night">Night (Smooth — dynaudnorm, recommended for Live TV)</option>
+          <option value="dialogue">Dialogue Boost (speechnorm)</option>
+          <option value="loudnorm">Loudnorm (single-pass EBU R128)</option>
+        </select>
+        <p class="text-[11px] text-slate-400">
+          Night (dynaudnorm) is smoothest across movies and live sports. Single-pass Loudnorm can occasionally jump in loudness.
+        </p>
+      </div>
+
+      <label class="flex cursor-pointer items-center justify-between gap-4 rounded-xl border border-surface-800 bg-surface-850 p-3.5">
+        <div>
+          <div class="text-xs font-semibold text-white">Normalize 5.1 Downmix</div>
+          <div class="text-[11px] text-slate-400">
+            Enables libmpv <code class="font-mono text-slate-300">audio-normalize-downmix</code> when downmixing surround audio to stereo.
+          </div>
+        </div>
+        <input
+          type="checkbox"
+          checked={audioNormalizeDownmix}
+          disabled={audioBusy}
+          onchange={(e) =>
+            updateAudioDefaults(
+              audioNormPreset,
+              (e.currentTarget as HTMLInputElement).checked
+            )}
+          class="h-4 w-4 shrink-0 accent-accent-500"
+        />
+      </label>
     </section>
 
     {#if activePortal}

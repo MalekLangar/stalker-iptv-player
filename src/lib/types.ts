@@ -49,6 +49,18 @@ export interface PortalProfile {
 
 export type DefaultPlayer = 'built-in' | 'vlc' | 'mpv';
 
+export type AudioNormPreset = 'off' | 'night' | 'dialogue' | 'loudnorm';
+
+export interface AudioSettingsDto {
+  audio_norm_preset: AudioNormPreset;
+  audio_normalize_downmix: boolean;
+}
+
+export interface ChannelAudioPrefs {
+  volume_offset: number;
+  norm_override: AudioNormPreset | null;
+}
+
 export interface AppSettings {
   default_to_vlc: boolean;
   default_player?: DefaultPlayer | null;
@@ -58,6 +70,8 @@ export interface AppSettings {
   recordings_dir?: string | null;
   channel_merging_enabled?: boolean;
   category_unification_enabled?: boolean;
+  audio_norm_preset?: AudioNormPreset;
+  audio_normalize_downmix?: boolean;
 }
 
 export interface GroupingSettings {
@@ -327,6 +341,11 @@ export interface MpvPlaybackState {
   position_secs: number;
   duration_secs: number;
   volume: number;
+  base_volume?: number;
+  channel_volume_offset?: number;
+  audio_norm_preset?: AudioNormPreset;
+  audio_normalize_downmix?: boolean;
+  audio_norm_warning?: string | null;
   audio_track_id: number | null;
   subtitle_track_id: number | null;
   audio_tracks: MpvTrack[];
