@@ -133,6 +133,9 @@ fn generate_raw_groups(provider_idx: usize) -> Vec<String> {
 fn generate_channels(provider_idx: usize, count: usize, groups: &[String]) -> Vec<(ChannelItem, String)> {
     let templates: &[(&str, &str)] = &[
         ("BE| La Une", "BE | Général"),
+        ("FR| La Une", "FR | Général"),
+        ("FR| Claire Une", "FR | Général"),
+        ("FR| Fortune TV", "FR | Général"),
         ("BE| RTL TVI", "BE | Général"),
         ("FR| Télé Cinéma Premier", "FR | Cinéma HD"),
         ("FR| Canal+ Sport", "FR | Sports"),
@@ -537,6 +540,7 @@ fn perf_bench_full_backend_suite() {
             "be",
             "cinema",
             "une",
+            "la une",
             "sport",
             "be| la une",
             "télé",
@@ -547,15 +551,32 @@ fn perf_bench_full_backend_suite() {
                 &format!("search '{q}' (merge=ON)"),
                 1,
                 5,
-                |r: &PagedChannelResponse| r.items.len(),
+                |r: &PagedChannelResponse| r.total_items,
                 || search_live_channels_sync(conn, "p1", q, &LiveCategoryFilter::All, true, 1, 50).unwrap(),
             );
             bench(
                 &format!("search '{q}' (merge=OFF)"),
                 1,
                 5,
-                |r: &PagedChannelResponse| r.items.len(),
+                |r: &PagedChannelResponse| r.total_items,
                 || search_live_channels_sync(conn, "p1", q, &LiveCategoryFilter::All, false, 1, 50).unwrap(),
+            );
+        }
+
+        // Assert short tokens in 'la une' and 'be| la une' do NOT collapse to 'une'.
+        for merge_mode in [true, false] {
+            let total_une = search_live_channels_sync(conn, "p1", "une", &LiveCategoryFilter::All, merge_mode, 1, 50)
+                .unwrap()
+                .total_items;
+            let total_la_une = search_live_channels_sync(conn, "p1", "la une", &LiveCategoryFilter::All, merge_mode, 1, 50)
+                .unwrap()
+                .total_items;
+            let total_be_la_une = search_live_channels_sync(conn, "p1", "be| la une", &LiveCategoryFilter::All, merge_mode, 1, 50)
+                .unwrap()
+                .total_items;
+            assert!(
+                total_une > total_la_une && total_la_une > total_be_la_une && total_be_la_une > 0,
+                "Expected strictly decreasing counts for merge={merge_mode}: une={total_une}, la une={total_la_une}, be| la une={total_be_la_une}"
             );
         }
 

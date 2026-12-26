@@ -4436,11 +4436,19 @@ pub fn search_live_channels_sync(
     }
 
     // Build optional FTS5 trigram pre-filter expression for tokens with >= 3 Unicode chars.
-    let fts_tokens: Vec<String> = query_tokens
-        .iter()
-        .filter(|t| t.chars().count() >= 3)
-        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-        .collect();
+    // Short tokens (1-2 chars) are NEVER dropped: they are enforced in SQL as an additional
+    // stage-2 AND filter (word-boundary for non-final completed words, substring for the final
+    // token while typing) AND verified in Rust against pre-folded search_text.
+    let mut fts_tokens: Vec<String> = Vec::new();
+    let mut short_tokens: Vec<(&str, bool)> = Vec::new(); // (token, require_word_boundary)
+    for (idx, &tok) in query_tokens.iter().enumerate() {
+        if tok.chars().count() >= 3 {
+            fts_tokens.push(format!("\"{}\"", tok.replace('"', "\"\"")));
+        } else {
+            let is_final = idx + 1 == query_tokens.len();
+            short_tokens.push((tok, !is_final));
+        }
+    }
     let use_fts = !fts_tokens.is_empty()
         && conn
             .query_row(
@@ -4455,6 +4463,38 @@ pub fn search_live_channels_sync(
         Some(fts_tokens.join(" AND "))
     } else {
         None
+    };
+
+    // Build stage-2 SQL AND clauses for short tokens (1-2 chars) and bind values.
+    let build_short_sql = |start_param_idx: usize,
+                           include_canon: bool,
+                           short_toks: &[(&str, bool)]|
+     -> (String, Vec<String>) {
+        let mut sql = String::new();
+        let mut binds = Vec::with_capacity(short_toks.len());
+        for (i, &(tok, word_boundary)) in short_toks.iter().enumerate() {
+            let p = start_param_idx + i;
+            if word_boundary {
+                if include_canon {
+                    sql.push_str(&format!(
+                        " AND ((' ' || pc.search_text || ' ') LIKE ?{p} OR (' ' || cc.search_text || ' ') LIKE ?{p})"
+                    ));
+                } else {
+                    sql.push_str(&format!(" AND (' ' || pc.search_text || ' ') LIKE ?{p}"));
+                }
+                binds.push(format!("% {tok} %"));
+            } else {
+                if include_canon {
+                    sql.push_str(&format!(
+                        " AND (instr(pc.search_text, ?{p}) > 0 OR instr(cc.search_text, ?{p}) > 0)"
+                    ));
+                } else {
+                    sql.push_str(&format!(" AND instr(pc.search_text, ?{p}) > 0"));
+                }
+                binds.push(tok.to_string());
+            }
+        }
+        (sql, binds)
     };
 
     // Row tuple uses pre-folded `search_text` columns (zero NFD normalization per row!).
@@ -4496,31 +4536,135 @@ pub fn search_live_channels_sync(
 
     let raw_rows: Vec<SearchRow> = match (category_filter, fts_expr.as_deref()) {
         (LiveCategoryFilter::All, Some(expr)) => {
+            let (short_sql, short_binds) =
+                build_short_sql(3, channel_merging_enabled, &short_tokens);
+            let sql = format!(
+                "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                        pc.raw_name, pc.search_text, pc.display_number,
+                        pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                        pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                 FROM provider_channels_fts fts
+                 INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
+                 INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                 WHERE provider_channels_fts MATCH ?1
+                   AND pc.provider_id = ?2
+                   AND cc.provider_id = ?2
+                   AND pc.is_active = 1{short_sql}"
+            );
             let mut stmt = conn
-                .prepare_cached(
-                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
-                            pc.raw_name, pc.search_text, pc.display_number,
-                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
-                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
-                     FROM provider_channels_fts fts
-                     INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
-                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
-                     WHERE provider_channels_fts MATCH ?1
-                       AND pc.provider_id = ?2
-                       AND cc.provider_id = ?2
-                       AND pc.is_active = 1",
-                )
+                .prepare_cached(&sql)
                 .map_err(|e| format!("Failed to prepare FTS live search query (all): {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + short_binds.len());
+            bind_vals.push(&expr);
+            bind_vals.push(&provider_id);
+            for b in &short_binds {
+                bind_vals.push(b);
+            }
             let rows = stmt
-                .query_map(params![expr, provider_id], map_row)
+                .query_map(rusqlite::params_from_iter(bind_vals), map_row)
                 .map_err(|e| format!("Failed to execute FTS live search query (all): {e}"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("Failed to read FTS live search row (all): {e}"))?;
             rows
         }
         (LiveCategoryFilter::All, None) => {
+            let (short_sql, short_binds) =
+                build_short_sql(2, channel_merging_enabled, &short_tokens);
+            let sql = format!(
+                "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                        pc.raw_name, pc.search_text, pc.display_number,
+                        pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                        pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                 FROM provider_channels pc INDEXED BY idx_provider_channels_provider_id
+                 INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                 WHERE pc.provider_id = ?1
+                   AND cc.provider_id = ?1
+                   AND pc.is_active = 1{short_sql}"
+            );
             let mut stmt = conn
-                .prepare_cached(
+                .prepare_cached(&sql)
+                .map_err(|e| format!("Failed to prepare live search query (all): {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(1 + short_binds.len());
+            bind_vals.push(&provider_id);
+            for b in &short_binds {
+                bind_vals.push(b);
+            }
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), map_row)
+                .map_err(|e| format!("Failed to execute live search query (all): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read live search row (all): {e}"))?;
+            rows
+        }
+        (LiveCategoryFilter::ProviderGroup(group_name), Some(expr)) => {
+            let target_group = group_name.trim().to_string();
+            let (short_sql, short_binds) =
+                build_short_sql(4, channel_merging_enabled, &short_tokens);
+            let sql = format!(
+                "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                        pc.raw_name, pc.search_text, pc.display_number,
+                        pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                        pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                 FROM provider_channels_fts fts
+                 INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
+                 INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                 WHERE provider_channels_fts MATCH ?1
+                   AND pc.provider_id = ?2
+                   AND cc.provider_id = ?2
+                   AND pc.is_active = 1
+                   AND LOWER(TRIM(pc.group_name)) = LOWER(?3){short_sql}"
+            );
+            let mut stmt = conn
+                .prepare_cached(&sql)
+                .map_err(|e| format!("Failed to prepare FTS live search query (group): {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3 + short_binds.len());
+            bind_vals.push(&expr);
+            bind_vals.push(&provider_id);
+            bind_vals.push(&target_group);
+            for b in &short_binds {
+                bind_vals.push(b);
+            }
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(bind_vals), map_row)
+                .map_err(|e| format!("Failed to execute FTS live search query (group): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read FTS live search row (group): {e}"))?;
+            rows
+        }
+        (LiveCategoryFilter::ProviderGroup(group_name), None) => {
+            let target_group = group_name.trim().to_string();
+            let (short_sql, short_binds) =
+                build_short_sql(3, channel_merging_enabled, &short_tokens);
+            let sql_exact = format!(
+                "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                        pc.raw_name, pc.search_text, pc.display_number,
+                        pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                        pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                 FROM provider_channels pc INDEXED BY idx_provider_channels_prov_active_group_canon
+                 INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                 WHERE pc.provider_id = ?1
+                   AND pc.is_active = 1
+                   AND pc.group_name = ?2
+                   AND cc.provider_id = ?1{short_sql}"
+            );
+            let mut stmt_exact = conn
+                .prepare_cached(&sql_exact)
+                .map_err(|e| format!("Failed to prepare exact live search query (group): {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + short_binds.len());
+            bind_vals.push(&provider_id);
+            bind_vals.push(&target_group);
+            for b in &short_binds {
+                bind_vals.push(b);
+            }
+            let exact_rows = stmt_exact
+                .query_map(rusqlite::params_from_iter(bind_vals.iter().copied()), map_row)
+                .map_err(|e| format!("Failed to execute exact live search query (group): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read exact live search row (group): {e}"))?;
+            if !exact_rows.is_empty() {
+                exact_rows
+            } else {
+                let sql_ci = format!(
                     "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
                             pc.raw_name, pc.search_text, pc.display_number,
                             pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
@@ -4530,82 +4674,13 @@ pub fn search_live_channels_sync(
                      WHERE pc.provider_id = ?1
                        AND cc.provider_id = ?1
                        AND pc.is_active = 1
-                       AND (?2 = '' OR instr(pc.search_text, ?2) > 0 OR instr(cc.search_text, ?2) > 0)",
-                )
-                .map_err(|e| format!("Failed to prepare live search query (all): {e}"))?;
-            let first_tok = query_tokens.first().copied().unwrap_or("");
-            let rows = stmt
-                .query_map(params![provider_id, first_tok], map_row)
-                .map_err(|e| format!("Failed to execute live search query (all): {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("Failed to read live search row (all): {e}"))?;
-            rows
-        }
-        (LiveCategoryFilter::ProviderGroup(group_name), Some(expr)) => {
-            let target_group = group_name.trim().to_string();
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
-                            pc.raw_name, pc.search_text, pc.display_number,
-                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
-                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
-                     FROM provider_channels_fts fts
-                     INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
-                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
-                     WHERE provider_channels_fts MATCH ?1
-                       AND pc.provider_id = ?2
-                       AND cc.provider_id = ?2
-                       AND pc.is_active = 1
-                       AND LOWER(TRIM(pc.group_name)) = LOWER(?3)",
-                )
-                .map_err(|e| format!("Failed to prepare FTS live search query (group): {e}"))?;
-            let rows = stmt
-                .query_map(params![expr, provider_id, target_group], map_row)
-                .map_err(|e| format!("Failed to execute FTS live search query (group): {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("Failed to read FTS live search row (group): {e}"))?;
-            rows
-        }
-        (LiveCategoryFilter::ProviderGroup(group_name), None) => {
-            let target_group = group_name.trim().to_string();
-            let mut stmt_exact = conn
-                .prepare_cached(
-                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
-                            pc.raw_name, pc.search_text, pc.display_number,
-                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
-                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
-                     FROM provider_channels pc INDEXED BY idx_provider_channels_prov_active_group_canon
-                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
-                     WHERE pc.provider_id = ?1
-                       AND pc.is_active = 1
-                       AND pc.group_name = ?2
-                       AND cc.provider_id = ?1",
-                )
-                .map_err(|e| format!("Failed to prepare exact live search query (group): {e}"))?;
-            let exact_rows = stmt_exact
-                .query_map(params![provider_id, target_group], map_row)
-                .map_err(|e| format!("Failed to execute exact live search query (group): {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("Failed to read exact live search row (group): {e}"))?;
-            if !exact_rows.is_empty() {
-                exact_rows
-            } else {
+                       AND LOWER(TRIM(pc.group_name)) = LOWER(?2){short_sql}"
+                );
                 let mut stmt = conn
-                    .prepare_cached(
-                        "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
-                                pc.raw_name, pc.search_text, pc.display_number,
-                                pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
-                                pc.epg_id, cc.display_name, cc.search_text, pc.group_name
-                         FROM provider_channels pc INDEXED BY idx_provider_channels_provider_id
-                         INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
-                         WHERE pc.provider_id = ?1
-                           AND cc.provider_id = ?1
-                           AND pc.is_active = 1
-                           AND LOWER(TRIM(pc.group_name)) = LOWER(?2)",
-                    )
+                    .prepare_cached(&sql_ci)
                     .map_err(|e| format!("Failed to prepare live search query (group): {e}"))?;
                 let rows = stmt
-                    .query_map(params![provider_id, target_group], map_row)
+                    .query_map(rusqlite::params_from_iter(bind_vals), map_row)
                     .map_err(|e| format!("Failed to execute live search query (group): {e}"))?
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(|e| format!("Failed to read live search row (group): {e}"))?;
@@ -4613,72 +4688,91 @@ pub fn search_live_channels_sync(
             }
         }
         (LiveCategoryFilter::Unified(cat_id), Some(expr)) => {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
-                            pc.raw_name, pc.search_text, pc.display_number,
-                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
-                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
-                     FROM provider_channels_fts fts
-                     INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
-                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
-                     WHERE provider_channels_fts MATCH ?1
-                       AND pc.provider_id = ?2
-                       AND cc.provider_id = ?2
-                       AND pc.is_active = 1
-                       AND (
-                           cc.override_category_id = ?3
-                           OR (
-                               cc.override_category_id IS NULL
-                               AND EXISTS (
-                                   SELECT 1
-                                   FROM provider_categories pcat
-                                   WHERE pcat.provider_id = pc.provider_id
-                                     AND pcat.scope = 'live'
-                                     AND pcat.raw_group = pc.group_name
-                                     AND pcat.canonical_category_id = ?3
-                               )
+            let (short_sql, short_binds) =
+                build_short_sql(4, channel_merging_enabled, &short_tokens);
+            let sql = format!(
+                "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                        pc.raw_name, pc.search_text, pc.display_number,
+                        pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                        pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                 FROM provider_channels_fts fts
+                 INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
+                 INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                 WHERE provider_channels_fts MATCH ?1
+                   AND pc.provider_id = ?2
+                   AND cc.provider_id = ?2
+                   AND pc.is_active = 1
+                   AND (
+                       cc.override_category_id = ?3
+                       OR (
+                           cc.override_category_id IS NULL
+                           AND EXISTS (
+                               SELECT 1
+                               FROM provider_categories pcat
+                               WHERE pcat.provider_id = pc.provider_id
+                                 AND pcat.scope = 'live'
+                                 AND pcat.raw_group = pc.group_name
+                                 AND pcat.canonical_category_id = ?3
                            )
-                       )",
-                )
+                       )
+                   ){short_sql}"
+            );
+            let mut stmt = conn
+                .prepare_cached(&sql)
                 .map_err(|e| format!("Failed to prepare FTS live search query (unified): {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3 + short_binds.len());
+            bind_vals.push(&expr);
+            bind_vals.push(&provider_id);
+            bind_vals.push(cat_id);
+            for b in &short_binds {
+                bind_vals.push(b);
+            }
             let rows = stmt
-                .query_map(params![expr, provider_id, cat_id], map_row)
+                .query_map(rusqlite::params_from_iter(bind_vals), map_row)
                 .map_err(|e| format!("Failed to execute FTS live search query (unified): {e}"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("Failed to read FTS live search row (unified): {e}"))?;
             rows
         }
         (LiveCategoryFilter::Unified(cat_id), None) => {
-            let mut stmt = conn
-                .prepare_cached(
-                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
-                            pc.raw_name, pc.search_text, pc.display_number,
-                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
-                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
-                     FROM provider_channels pc
-                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
-                     WHERE pc.provider_id = ?1
-                       AND cc.provider_id = ?1
-                       AND pc.is_active = 1
-                       AND (
-                           cc.override_category_id = ?2
-                           OR (
-                               cc.override_category_id IS NULL
-                               AND EXISTS (
-                                   SELECT 1
-                                   FROM provider_categories pcat
-                                   WHERE pcat.provider_id = pc.provider_id
-                                     AND pcat.scope = 'live'
-                                     AND pcat.raw_group = pc.group_name
-                                     AND pcat.canonical_category_id = ?2
-                               )
+            let (short_sql, short_binds) =
+                build_short_sql(3, channel_merging_enabled, &short_tokens);
+            let sql = format!(
+                "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                        pc.raw_name, pc.search_text, pc.display_number,
+                        pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                        pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                 FROM provider_channels pc
+                 INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                 WHERE pc.provider_id = ?1
+                   AND cc.provider_id = ?1
+                   AND pc.is_active = 1
+                   AND (
+                       cc.override_category_id = ?2
+                       OR (
+                           cc.override_category_id IS NULL
+                           AND EXISTS (
+                               SELECT 1
+                               FROM provider_categories pcat
+                               WHERE pcat.provider_id = pc.provider_id
+                                 AND pcat.scope = 'live'
+                                 AND pcat.raw_group = pc.group_name
+                                 AND pcat.canonical_category_id = ?2
                            )
-                       )",
-                )
+                       )
+                   ){short_sql}"
+            );
+            let mut stmt = conn
+                .prepare_cached(&sql)
                 .map_err(|e| format!("Failed to prepare live search query (unified): {e}"))?;
+            let mut bind_vals: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(2 + short_binds.len());
+            bind_vals.push(&provider_id);
+            bind_vals.push(cat_id);
+            for b in &short_binds {
+                bind_vals.push(b);
+            }
             let rows = stmt
-                .query_map(params![provider_id, cat_id], map_row)
+                .query_map(rusqlite::params_from_iter(bind_vals), map_row)
                 .map_err(|e| format!("Failed to execute live search query (unified): {e}"))?
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|e| format!("Failed to read live search row (unified): {e}"))?;
@@ -4686,17 +4780,30 @@ pub fn search_live_channels_sync(
         }
     };
 
-    // Fast zero-allocation check against pre-folded `search_text`; only falls back to
-    // folding `raw_name` when `use_fts` already narrowed the row (e.g. direct SQL UPDATE).
+    // Zero-allocation word-boundary helper for normalized space-delimited text.
+    let token_matches = |haystack: &str, tok: &str, word_boundary: bool| -> bool {
+        if word_boundary {
+            haystack.split(' ').any(|w| w == tok)
+        } else {
+            haystack.contains(tok)
+        }
+    };
+
+    // Fast zero-allocation check against pre-folded `search_text`; enforces word-boundary
+    // matching on non-final short tokens (1-2 chars) and substring/prefix matching on the
+    // final token and 3+ char tokens.
     let row_matches = |row: &SearchRow, include_canon: bool| -> bool {
         if query_tokens.is_empty() {
             return true;
         }
         let pc_st = row.4.as_str();
         let cc_st = row.12.as_str();
-        let all_in_pre_folded = query_tokens
-            .iter()
-            .all(|tok| pc_st.contains(tok) || (include_canon && cc_st.contains(tok)));
+        let all_in_pre_folded = query_tokens.iter().enumerate().all(|(idx, tok)| {
+            let is_final = idx + 1 == query_tokens.len();
+            let need_boundary = tok.chars().count() < 3 && !is_final;
+            token_matches(pc_st, tok, need_boundary)
+                || (include_canon && token_matches(cc_st, tok, need_boundary))
+        });
         if all_in_pre_folded {
             return true;
         }
@@ -4708,7 +4815,11 @@ pub fn search_live_channels_sync(
                 row.5,
                 if include_canon { row.11.as_str() } else { "" }
             ));
-            return query_tokens.iter().all(|tok| fallback.contains(tok));
+            return query_tokens.iter().enumerate().all(|(idx, tok)| {
+                let is_final = idx + 1 == query_tokens.len();
+                let need_boundary = tok.chars().count() < 3 && !is_final;
+                token_matches(&fallback, tok, need_boundary)
+            });
         }
         false
     };
@@ -6423,5 +6534,86 @@ mod tests {
         let r_p2 = search_live_channels_sync(&conn, "p2", "la une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
         assert_eq!(r_p2.total_items, 1);
         assert_eq!(r_p2.items[0].id, "100");
+    }
+
+    #[test]
+    fn search_short_tokens_word_boundaries_and_two_stage_and_filter() {
+        let db = CatalogDb::open_in_memory().unwrap();
+        let mut conn = db.conn.lock().unwrap();
+        upsert_provider_sync(&conn, "p1", "Provider 1", "stalker", "p1").unwrap();
+
+        let make_ch = |id: &str, name: &str| ChannelItem {
+            id: id.into(),
+            number: id.into(),
+            name: name.into(),
+            logo: None,
+            category_id: "cat".into(),
+            cmd: format!("http://example.invalid/{id}.ts"),
+            has_archive: false,
+            archive_duration_hours: None,
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+
+        let rows = vec![
+            (make_ch("1", "FR| FORTUNE"), "FR | General".into()),
+            (make_ch("2", "FR| CLAIRE UNE"), "FR | General".into()),
+            (make_ch("3", "FR| LA UNE"), "FR | General".into()),
+            (make_ch("4", "BE| LA UNE FHD"), "BE | General".into()),
+        ];
+        upsert_live_channels_with_options_sync(&mut conn, "p1", &rows, true, true).unwrap();
+
+        // Search-only normalizer must keep 1-2 char tokens and strip delimiters.
+        assert_eq!(normalize_search_text("BE| LA UNE"), "be la une");
+        assert_eq!(normalize_search_text("FR｜M6 / TF-1"), "fr m6 tf 1");
+
+        // 1. "une" matches all 4 channels (merge=OFF and merge=ON).
+        let r_une_off = search_live_channels_sync(&conn, "p1", "une", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        assert_eq!(r_une_off.total_items, 4, "'une' must match all 4 channels (merge=OFF)");
+        let r_une_on = search_live_channels_sync(&conn, "p1", "une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_une_on.total_items, 4, "'une' must match all 4 distinct canonical channels (merge=ON)");
+
+        // 2. "la une" matches ONLY "FR| LA UNE" and "BE| LA UNE FHD" (NOT "FR| CLAIRE UNE" or "FR| FORTUNE").
+        let r_la_off = search_live_channels_sync(&conn, "p1", "la une", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        let la_ids: HashSet<String> = r_la_off.items.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(r_la_off.total_items, 2, "'la une' must exclude 'CLAIRE UNE' and 'FORTUNE'");
+        assert!(la_ids.contains("3") && la_ids.contains("4"), "got ids: {la_ids:?}");
+        let r_la_on = search_live_channels_sync(&conn, "p1", "la une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_la_on.total_items, 2, "'la une' merge=ON must match 2 canonical channels");
+
+        // 3. "be| la une" matches ONLY "BE| LA UNE FHD".
+        let r_be_off = search_live_channels_sync(&conn, "p1", "be| la une", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        assert_eq!(r_be_off.total_items, 1, "'be| la une' must match only BE| LA UNE FHD");
+        assert_eq!(r_be_off.items[0].id, "4");
+        let r_be_on = search_live_channels_sync(&conn, "p1", "be| la une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_be_on.total_items, 1, "'be| la une' merge=ON must match only 1 canonical row");
+        assert_eq!(r_be_on.items[0].id, "4");
+
+        // 4. Final short token still supports prefix/substring matching while typing.
+        let r_typing = search_live_channels_sync(&conn, "p1", "la u", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        assert_eq!(r_typing.total_items, 2, "'la u' must match 'FR| LA UNE' and 'BE| LA UNE FHD'");
+
+        // 5. Merged row whose feed carries "be|" / "la" is still found by "be| la une" when merge=ON.
+        let canon_be = canonical_channel_id_for("p1", "4");
+        let feed_row = vec![(make_ch("5", "BE| LA UNE HD"), "BE | Backup".into())];
+        upsert_live_channels_with_options_sync(&mut conn, "p1", &feed_row, true, true).unwrap();
+        conn.execute(
+            "UPDATE provider_channels SET canonical_channel_id = ?1 WHERE provider_id = 'p1' AND remote_id = '5'",
+            params![canon_be],
+        )
+        .unwrap();
+        let r_merged_on = search_live_channels_sync(&conn, "p1", "be| la une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_merged_on.total_items, 1, "merge=ON must collapse feeds to 1 canonical row");
+        assert_eq!(r_merged_on.items[0].canonical_id.as_deref(), Some(canon_be.as_str()));
+        assert_eq!(r_merged_on.items[0].feed_count, 2);
+
+        let r_merged_off = search_live_channels_sync(&conn, "p1", "be| la une", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        assert_eq!(r_merged_off.total_items, 2, "merge=OFF must return both distinct raw rows");
+        let merged_off_ids: HashSet<String> = r_merged_off.items.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(merged_off_ids.len(), 2);
     }
 }
