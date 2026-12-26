@@ -1,7 +1,8 @@
 use crate::catalog_db::{
     collapse_channels_to_canonical_sync, enrich_unmerged_channels_sync,
-    get_canonical_channel_for_remote_sync, pin_canonical_source_sync, provider_channel_id_for,
-    ChannelTelemetry, ProviderCategoryRow, UnifiedCategorySummary, UnmergeSummary,
+    get_canonical_channel_for_remote_sync, normalize_search_text, pin_canonical_source_sync,
+    provider_channel_id_for, ChannelTelemetry, LiveCategoryFilter, ProviderCategoryRow,
+    UnifiedCategorySummary, UnmergeSummary,
 };
 use crate::channel_matcher::{
     list_linked_groups_sync, list_match_candidates_sync, merge_channels_sync,
@@ -507,15 +508,19 @@ fn filter_all_channels_matching(
     cat: &str,
     needle: &str,
 ) -> Vec<ChannelItem> {
+    let norm_query = normalize_search_text(needle);
+    let tokens: Vec<&str> = norm_query.split_whitespace().collect();
     all.iter()
         .filter(|ch| {
             let cat_ok = cat == "*" || ch.category_id == cat;
             if !cat_ok {
                 return false;
             }
-            needle.is_empty()
-                || ch.name.to_lowercase().contains(needle)
-                || ch.number.to_lowercase().contains(needle)
+            if tokens.is_empty() {
+                return true;
+            }
+            let combined = normalize_search_text(&format!("{} {}", ch.name, ch.number));
+            tokens.iter().all(|tok| combined.contains(tok))
         })
         .cloned()
         .collect()
@@ -554,20 +559,37 @@ async fn collapse_and_paginate_channels(
     page: usize,
 ) -> PagedChannelResponse {
     let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
+    let page_size = 50usize;
+    let target_page = page.max(1);
     let pid = provider_id.to_string();
+
+    if !merge_enabled {
+        // Unmerged mode is strictly 1:1 with `matching`, so paginate BEFORE SQLite telemetry lookup.
+        let total_items = matching.len();
+        let offset = (target_page - 1) * page_size;
+        let slice: Vec<ChannelItem> = matching.into_iter().skip(offset).take(page_size).collect();
+        let fallback = slice.clone();
+        let items = state
+            .catalog_db
+            .with_conn(move |conn| enrich_unmerged_channels_sync(conn, &pid, &slice))
+            .await
+            .unwrap_or(fallback);
+        return PagedChannelResponse {
+            page: target_page,
+            total_items,
+            page_size,
+            items,
+            cancelled: false,
+        };
+    }
+
     let fallback = matching.clone();
     let processed = state
         .catalog_db
-        .with_conn(move |conn| {
-            if merge_enabled {
-                collapse_channels_to_canonical_sync(conn, &pid, &matching)
-            } else {
-                enrich_unmerged_channels_sync(conn, &pid, &matching)
-            }
-        })
+        .with_conn(move |conn| collapse_channels_to_canonical_sync(conn, &pid, &matching))
         .await
         .unwrap_or(fallback);
-    paginate_channels(processed, page)
+    paginate_channels(processed, target_page)
 }
 
 async fn sync_and_collapse_page_items(
@@ -654,6 +676,49 @@ pub async fn get_live_channels_page(
 
     let mut rx = state.subscribe_section_gen("live");
     let expected_gen = *rx.borrow();
+
+    // Local SQLite catalog search: fast, accent/delimiter-normalized, provider-scoped,
+    // feed-name-aware, and paginated strictly before feed enrichment.
+    if !needle.is_empty() {
+        let synced_count = state
+            .catalog_db
+            .count_active_live_channels(session.portal_id.clone())
+            .await
+            .unwrap_or(0);
+        if synced_count > 0 {
+            let merge_enabled = state.store.read().await.settings.channel_merging_enabled;
+            let cat_filter = if cat == "*" {
+                LiveCategoryFilter::All
+            } else {
+                let cats_opt = state.categories_cache.read().await.live.clone();
+                let group_title = cats_opt
+                    .and_then(|cats| cats.into_iter().find(|c| c.id == cat).map(|c| c.title))
+                    .unwrap_or_else(|| cat.to_string());
+                LiveCategoryFilter::ProviderGroup(group_title)
+            };
+            let res = state
+                .catalog_db
+                .search_live_channels(
+                    session.portal_id.clone(),
+                    search_norm.clone(),
+                    cat_filter,
+                    merge_enabled,
+                    target_page,
+                    50,
+                )
+                .await?;
+            if *rx.borrow() != expected_gen {
+                return Ok(PagedChannelResponse {
+                    page: target_page,
+                    total_items: 0,
+                    page_size: 50,
+                    items: Vec::new(),
+                    cancelled: true,
+                });
+            }
+            return Ok(res);
+        }
+    }
 
     if session.provider_type == ProviderType::Xtream {
         let cached_opt = state.xtream_live_cache.read().await.clone();

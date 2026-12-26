@@ -320,17 +320,42 @@ struct PlannedAction {
 fn load_normalized_from_row(
     raw_name: String,
     group_name: String,
-    _normalized_name: String,
-    _tokens_json: String,
-    _digits_sig: String,
-    _timeshift: i32,
-    _lang_family: String,
-    _region_tag: Option<String>,
-    _advertised_res: Option<i64>,
-    _is_backup_tag: i64,
+    normalized_name: String,
+    tokens_json: String,
+    digits_sig: String,
+    timeshift: i32,
+    lang_family: String,
+    region_tag: Option<String>,
+    advertised_res: Option<i64>,
+    is_backup_tag: i64,
+    reuse_stored: bool,
 ) -> NormalizedChannel {
-    // Always re-normalize from raw_name/group_name during matching so stale pre-fix
-    // SQLite normalization columns never split otherwise identical channels.
+    if reuse_stored && !normalized_name.is_empty() {
+        let tokens: Vec<String> = serde_json::from_str(&tokens_json).unwrap_or_default();
+        if !tokens.is_empty() {
+            let compact = tokens.join("");
+            let mut dedup_sorted: BTreeSet<String> = BTreeSet::new();
+            for t in &tokens {
+                dedup_sorted.insert(t.clone());
+            }
+            let sorted_tokens: Vec<String> = dedup_sorted.into_iter().collect();
+            let sorted_key = sorted_tokens.join(" ");
+            return NormalizedChannel {
+                raw_name,
+                normalized_name,
+                tokens,
+                sorted_tokens,
+                sorted_key,
+                compact,
+                digits_sig,
+                timeshift,
+                lang_family,
+                region_tag,
+                advertised_res,
+                is_backup_tag: is_backup_tag != 0,
+            };
+        }
+    }
     normalize_channel(&raw_name, &group_name)
 }
 
@@ -342,6 +367,18 @@ pub async fn run_channel_matching(
     // Stage 1: Snapshot data from SQLite.
     let (pc_rows, canon_rows, existing_statuses, sym_rejected) = db
         .with_conn(|conn| {
+            let stored_ver: Option<i64> = conn
+                .query_row(
+                    "SELECT value FROM catalog_meta WHERE key = 'normalizer_version'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .and_then(|s| s.parse::<i64>().ok());
+            let reuse_stored = stored_ver == Some(crate::catalog_db::NORMALIZER_VERSION)
+                || stored_ver.is_none();
+
             let mut pc_stmt = conn
                 .prepare(
                     "SELECT id, provider_id, canonical_channel_id, raw_name, group_name, normalized_name,
@@ -365,6 +402,7 @@ pub async fn run_channel_matching(
                         r.get(10)?,
                         r.get(11)?,
                         r.get(12)?,
+                        reuse_stored,
                     );
                     Ok(ChannelEntry {
                         id: r.get(0)?,
@@ -379,7 +417,8 @@ pub async fn run_channel_matching(
 
             let mut c_stmt = conn
                 .prepare(
-                    "SELECT id, provider_id, display_name, group_name
+                    "SELECT id, provider_id, display_name, group_name, normalized_name,
+                            digits_sig, timeshift, lang_family, region_tag
                      FROM canonical_channels
                      ORDER BY provider_id, digits_sig, timeshift, lang_family, id",
                 )
@@ -388,7 +427,40 @@ pub async fn run_channel_matching(
                 .query_map([], |r| {
                     let display_name: String = r.get(2)?;
                     let group_name: String = r.get::<_, Option<String>>(3)?.unwrap_or_default();
-                    let norm = normalize_channel(&display_name, &group_name);
+                    let normalized_name: String = r.get(4)?;
+                    let digits_sig: String = r.get(5)?;
+                    let timeshift: i32 = r.get(6)?;
+                    let lang_family: String = r.get(7)?;
+                    let region_tag: Option<String> = r.get(8)?;
+                    let norm = if reuse_stored && !normalized_name.is_empty() {
+                        let tokens: Vec<String> = normalized_name
+                            .split_whitespace()
+                            .map(ToOwned::to_owned)
+                            .collect();
+                        let compact = tokens.join("");
+                        let mut dedup_sorted: BTreeSet<String> = BTreeSet::new();
+                        for t in &tokens {
+                            dedup_sorted.insert(t.clone());
+                        }
+                        let sorted_tokens: Vec<String> = dedup_sorted.into_iter().collect();
+                        let sorted_key = sorted_tokens.join(" ");
+                        NormalizedChannel {
+                            raw_name: display_name,
+                            normalized_name,
+                            tokens,
+                            sorted_tokens,
+                            sorted_key,
+                            compact,
+                            digits_sig,
+                            timeshift,
+                            lang_family,
+                            region_tag,
+                            advertised_res: None,
+                            is_backup_tag: false,
+                        }
+                    } else {
+                        normalize_channel(&display_name, &group_name)
+                    };
                     Ok(CanonicalEntry {
                         id: r.get(0)?,
                         provider_id: r.get(1)?,
@@ -1184,15 +1256,62 @@ pub fn unmerge_all_channels_sync(
     let affected_groups = merged_canons.len();
     let mut affected_feeds = 0usize;
 
+    // Bulk-fetch all provider_channels belonging to merged groups in one query
+    // and reuse stored normalization columns when present.
+    let mut pcs_by_canon: HashMap<
+        String,
+        Vec<(String, String, String, String, Option<String>, String, String, i32, String, Option<String>)>,
+    > = HashMap::new();
     {
-        let mut select_pcs = tx
+        let mut all_pcs_stmt = tx
             .prepare_cached(
-                "SELECT id, provider_id, raw_name, group_name, logo_url
-                 FROM provider_channels
-                 WHERE canonical_channel_id = ?1
-                 ORDER BY id ASC",
+                "SELECT pc.canonical_channel_id, pc.id, pc.provider_id, pc.raw_name, pc.group_name,
+                        pc.logo_url, pc.normalized_name, pc.digits_sig, pc.timeshift,
+                        pc.lang_family, pc.region_tag
+                 FROM provider_channels pc
+                 WHERE (?1 IS NULL OR pc.provider_id = ?1)
+                 ORDER BY pc.canonical_channel_id ASC, pc.id ASC",
             )
-            .map_err(|e| format!("Failed to prepare group provider_channels select: {e}"))?;
+            .map_err(|e| format!("Failed to prepare bulk provider_channels select: {e}"))?;
+        let merged_set: HashSet<&str> = merged_canons.iter().map(|(cid, _)| cid.as_str()).collect();
+        let rows = all_pcs_stmt
+            .query_map(params![valid_pid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
+                    r.get::<_, String>(6)?,
+                    r.get::<_, String>(7)?,
+                    r.get::<_, i32>(8)?,
+                    r.get::<_, String>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                ))
+            })
+            .map_err(|e| format!("Failed to execute bulk provider_channels select: {e}"))?;
+        for row in rows {
+            let (canon_id, pc_id, pc_pid, raw_name, group_name, logo_url, norm_name, digits_sig, timeshift, lang_family, region_tag) =
+                row.map_err(|e| format!("Failed to read bulk provider_channel row: {e}"))?;
+            if merged_set.contains(canon_id.as_str()) {
+                pcs_by_canon.entry(canon_id).or_default().push((
+                    pc_id,
+                    pc_pid,
+                    raw_name,
+                    group_name,
+                    logo_url,
+                    norm_name,
+                    digits_sig,
+                    timeshift,
+                    lang_family,
+                    region_tag,
+                ));
+            }
+        }
+    }
+
+    {
         let mut update_existing_canon = tx
             .prepare_cached(
                 "UPDATE canonical_channels
@@ -1215,8 +1334,8 @@ pub fn unmerge_all_channels_sync(
                 "INSERT INTO canonical_channels
                     (id, provider_id, display_name, normalized_name, group_name, logo_url,
                      pinned_source_id, digits_sig, timeshift, lang_family, region_tag,
-                     created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?11)",
+                     search_text, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?12)",
             )
             .map_err(|e| format!("Failed to prepare standalone canonical insert: {e}"))?;
         let mut reparent_pc = tx
@@ -1229,48 +1348,59 @@ pub fn unmerge_all_channels_sync(
             .map_err(|e| format!("Failed to prepare provider_channel detach update: {e}"))?;
 
         for (canon_id, _canon_pid) in merged_canons {
-            let pcs: Vec<(String, String, String, String, Option<String>)> = select_pcs
-                .query_map(params![canon_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-                })
-                .map_err(|e| format!("Failed to list group provider_channels: {e}"))?
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("Failed to map group provider_channels: {e}"))?;
-
-            for (idx, (pc_id, pc_pid, raw_name, group_name, logo_url)) in pcs.into_iter().enumerate() {
+            let Some(pcs) = pcs_by_canon.remove(&canon_id) else {
+                continue;
+            };
+            for (idx, (pc_id, pc_pid, raw_name, group_name, logo_url, stored_norm, stored_digits, stored_ts, stored_lang, stored_region)) in
+                pcs.into_iter().enumerate()
+            {
                 affected_feeds += 1;
-                let norm = normalize_channel(&raw_name, &group_name);
+                let (norm_name, digits_sig, timeshift, lang_family, region_tag) =
+                    if !stored_norm.is_empty() {
+                        (stored_norm, stored_digits, stored_ts, stored_lang, stored_region)
+                    } else {
+                        let norm = normalize_channel(&raw_name, &group_name);
+                        (
+                            norm.normalized_name,
+                            norm.digits_sig,
+                            norm.timeshift,
+                            norm.lang_family,
+                            norm.region_tag,
+                        )
+                    };
                 if idx == 0 {
                     // Reuse original canonical_channel_id so FK cascades preserve rejected match_candidates.
                     update_existing_canon
                         .execute(params![
                             pc_pid,
                             raw_name,
-                            norm.normalized_name,
+                            norm_name,
                             group_name,
                             logo_url,
-                            norm.digits_sig,
-                            norm.timeshift,
-                            norm.lang_family,
-                            norm.region_tag,
+                            digits_sig,
+                            timeshift,
+                            lang_family,
+                            region_tag,
                             now,
                             canon_id
                         ])
                         .map_err(|e| format!("Failed to reset canonical channel '{canon_id}': {e}"))?;
                 } else {
                     let new_canon_id = format!("canon::unmerged::{}", Uuid::new_v4());
+                    let cc_search_text = crate::catalog_db::normalize_search_text(&raw_name);
                     insert_standalone_canon
                         .execute(params![
                             new_canon_id,
                             pc_pid,
                             raw_name,
-                            norm.normalized_name,
+                            norm_name,
                             group_name,
                             logo_url,
-                            norm.digits_sig,
-                            norm.timeshift,
-                            norm.lang_family,
-                            norm.region_tag,
+                            digits_sig,
+                            timeshift,
+                            lang_family,
+                            region_tag,
+                            cc_search_text,
                             now
                         ])
                         .map_err(|e| format!("Failed to insert standalone canonical channel: {e}"))?;

@@ -1,7 +1,7 @@
 use crate::category_normalizer::{normalize_category, LINK_ORIGIN_AUTO_EXACT};
-use crate::channel_normalizer::normalize_channel;
+use crate::channel_normalizer::{fold_nfd, normalize_channel};
 use crate::failover_ranker::{rank_candidates, FailoverCandidate};
-use crate::models::{ChannelAudioPrefs, ChannelFeedDto, ChannelItem, ProviderType};
+use crate::models::{ChannelAudioPrefs, ChannelFeedDto, ChannelItem, PagedChannelResponse, ProviderType};
 use crate::smart_collections::seed_builtin_collections;
 use chrono::Utc;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex};
 
 pub const CATALOG_DB_FILENAME: &str = "catalog.db";
 pub const NORMALIZER_VERSION: i64 = 2;
+pub const SCHEMA_PERF_VERSION: &str = "4";
+const SCHEMA_PERF_VERSION_KEY: &str = "schema_perf_version";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ChannelTelemetry {
@@ -104,11 +106,27 @@ impl CatalogDb {
             .map_err(|e| format!("Failed to open catalog DB at {}: {e}", path.display()))?;
         init_connection(&conn, true)?;
         init_schema(&conn)?;
-        migrate_phase2_schema(&conn)?;
-        migrate_channel_provider_scope_schema(&conn)?;
-        migrate_category_unifier_schema(&conn)?;
-        migrate_audio_prefs_schema(&conn)?;
-        seed_builtin_collections(&conn)?;
+        let current_ver: Option<String> = conn
+            .query_row(
+                "SELECT value FROM catalog_meta WHERE key = ?1",
+                params![SCHEMA_PERF_VERSION_KEY],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if current_ver.as_deref() != Some(SCHEMA_PERF_VERSION) {
+            migrate_phase2_schema(&conn)?;
+            migrate_channel_provider_scope_schema(&conn)?;
+            migrate_category_unifier_schema(&conn)?;
+            migrate_audio_prefs_schema(&conn)?;
+            migrate_search_and_perf_schema(&conn)?;
+            seed_builtin_collections(&conn)?;
+            let _ = conn.execute(
+                "INSERT INTO catalog_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![SCHEMA_PERF_VERSION_KEY, SCHEMA_PERF_VERSION],
+            );
+        }
         Ok(Self {
             path,
             conn: Arc::new(Mutex::new(conn)),
@@ -125,7 +143,13 @@ impl CatalogDb {
         migrate_channel_provider_scope_schema(&conn)?;
         migrate_category_unifier_schema(&conn)?;
         migrate_audio_prefs_schema(&conn)?;
+        migrate_search_and_perf_schema(&conn)?;
         seed_builtin_collections(&conn)?;
+        let _ = conn.execute(
+            "INSERT INTO catalog_meta (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![SCHEMA_PERF_VERSION_KEY, SCHEMA_PERF_VERSION],
+        );
         Ok(Self {
             path: PathBuf::from(":memory:"),
             conn: Arc::new(Mutex::new(conn)),
@@ -366,6 +390,43 @@ impl CatalogDb {
         })
         .await
     }
+
+    pub async fn count_active_live_channels(&self, provider_id: String) -> Result<usize, String> {
+        self.with_conn(move |conn| count_active_live_channels_sync(conn, &provider_id))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_live_channels(
+        &self,
+        provider_id: String,
+        query: String,
+        category_filter: LiveCategoryFilter,
+        channel_merging_enabled: bool,
+        page: usize,
+        page_size: usize,
+    ) -> Result<PagedChannelResponse, String> {
+        self.with_conn(move |conn| {
+            search_live_channels_sync(
+                conn,
+                &provider_id,
+                &query,
+                &category_filter,
+                channel_merging_enabled,
+                page,
+                page_size,
+            )
+        })
+        .await
+    }
+}
+
+/// Scope filter for live channel catalog queries and searches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiveCategoryFilter {
+    All,
+    Unified(i64),
+    ProviderGroup(String),
 }
 
 pub fn provider_type_str(provider_type: ProviderType) -> &'static str {
@@ -1837,6 +1898,220 @@ pub fn set_channel_audio_prefs_sync(
     })
 }
 
+/// Idempotent migration adding:
+/// - Pre-folded `search_text` column on `provider_channels` and `canonical_channels`
+/// - Covering/lookup indexes eliminating full scans & temp B-trees on list/category queries
+/// - FTS5 `trigram` virtual table (`provider_channels_fts`) with sync triggers when compiled in
+pub fn migrate_search_and_perf_schema(conn: &Connection) -> Result<(), String> {
+    ensure_column(
+        conn,
+        "provider_channels",
+        "search_text",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+    ensure_column(
+        conn,
+        "canonical_channels",
+        "search_text",
+        "TEXT NOT NULL DEFAULT ''",
+    )?;
+
+    // Composite covering/lookup indexes derived from EXPLAIN QUERY PLAN analysis.
+    conn.execute_batch(
+        "DROP INDEX IF EXISTS idx_canonical_channels_exact_lookup;
+         DROP INDEX IF EXISTS idx_provider_channels_prov_active_group;
+         CREATE INDEX IF NOT EXISTS idx_provider_channels_prov_active_canon
+             ON provider_channels(provider_id, is_active, canonical_channel_id);
+         CREATE INDEX IF NOT EXISTS idx_provider_channels_prov_active_group_canon
+             ON provider_channels(provider_id, is_active, group_name, canonical_channel_id);
+         CREATE INDEX IF NOT EXISTS idx_canonical_channels_prov_override
+             ON canonical_channels(provider_id, override_category_id);
+         CREATE INDEX IF NOT EXISTS idx_canonical_channels_prov_lower_name
+             ON canonical_channels(provider_id, LOWER(display_name), id);
+         CREATE INDEX IF NOT EXISTS idx_provider_channels_prov_lower_raw_name
+             ON provider_channels(provider_id, is_active, LOWER(raw_name), id);
+         CREATE INDEX IF NOT EXISTS idx_provider_categories_prov_scope_hidden
+             ON provider_categories(provider_id, scope, hidden, raw_group);
+         CREATE INDEX IF NOT EXISTS idx_canonical_categories_prov_scope_sort
+             ON canonical_categories(provider_id, scope, hidden, sort_order, LOWER(display_name), id);",
+    )
+    .map_err(|e| format!("Failed to create perf covering indexes: {e}"))?;
+
+    // Backfill search_text for any rows with empty search_text.
+    let pending_cc: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, display_name FROM canonical_channels WHERE search_text = ''")
+            .map_err(|e| format!("Failed to prepare cc search_text backfill: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .map_err(|e| format!("Failed to query cc search_text backfill: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to map cc search_text backfill: {e}"))?;
+        rows
+    };
+    if !pending_cc.is_empty() {
+        let mut upd = conn
+            .prepare_cached("UPDATE canonical_channels SET search_text = ?1 WHERE id = ?2")
+            .map_err(|e| format!("Failed to prepare cc search_text update: {e}"))?;
+        for (id, name) in pending_cc {
+            let st = normalize_search_text(&name);
+            upd.execute(params![st, id])
+                .map_err(|e| format!("Failed to backfill cc search_text: {e}"))?;
+        }
+    }
+
+    let pending_pc: Vec<(String, String, String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, raw_name, normalized_name, group_name, display_number
+                 FROM provider_channels WHERE search_text = ''",
+            )
+            .map_err(|e| format!("Failed to prepare pc search_text backfill: {e}"))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+            .map_err(|e| format!("Failed to query pc search_text backfill: {e}"))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to map pc search_text backfill: {e}"))?;
+        rows
+    };
+    if !pending_pc.is_empty() {
+        let mut upd = conn
+            .prepare_cached("UPDATE provider_channels SET search_text = ?1 WHERE id = ?2")
+            .map_err(|e| format!("Failed to prepare pc search_text update: {e}"))?;
+        for (id, raw_name, norm_name, group_name, display_number) in pending_pc {
+            let st = build_provider_channel_search_text(
+                &raw_name,
+                &norm_name,
+                &group_name,
+                &display_number,
+            );
+            upd.execute(params![st, id])
+                .map_err(|e| format!("Failed to backfill pc search_text: {e}"))?;
+        }
+    }
+
+    // Create FTS5 trigram index if bundled SQLite supports it.
+    let fts5_available = sqlite_compile_options(conn)
+        .iter()
+        .any(|o| o.eq_ignore_ascii_case("ENABLE_FTS5"));
+    if fts5_available {
+        let fts_exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_channels_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+
+        let needs_rebuild = !fts_exists
+            || conn
+                .query_row(
+                    "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'provider_channels_fts'",
+                    [],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .map(|sql| sql.contains("raw_name"))
+                .unwrap_or(false);
+
+        if needs_rebuild {
+            conn.execute_batch(
+                "DROP TRIGGER IF EXISTS trg_pc_fts_ai;
+                 DROP TRIGGER IF EXISTS trg_pc_fts_ad;
+                 DROP TRIGGER IF EXISTS trg_pc_fts_au;
+                 DROP TABLE IF EXISTS provider_channels_fts;",
+            )
+            .map_err(|e| format!("Failed to drop old provider_channels_fts: {e}"))?;
+        }
+
+        conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS provider_channels_fts USING fts5(
+                pc_id UNINDEXED,
+                provider_id UNINDEXED,
+                search_text,
+                tokenize='trigram'
+            );",
+        )
+        .map_err(|e| format!("Failed to create provider_channels_fts table: {e}"))?;
+        create_pc_fts_triggers(conn)?;
+
+        if needs_rebuild {
+            rebuild_pc_fts(conn)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn create_pc_fts_triggers(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "CREATE TRIGGER IF NOT EXISTS trg_pc_fts_ai
+         AFTER INSERT ON provider_channels
+         BEGIN
+             INSERT INTO provider_channels_fts(rowid, pc_id, provider_id, search_text)
+             VALUES (new.rowid, new.id, new.provider_id, new.search_text);
+         END;
+
+         CREATE TRIGGER IF NOT EXISTS trg_pc_fts_ad
+         AFTER DELETE ON provider_channels
+         BEGIN
+             DELETE FROM provider_channels_fts WHERE rowid = old.rowid;
+         END;
+
+         CREATE TRIGGER IF NOT EXISTS trg_pc_fts_au
+         AFTER UPDATE OF search_text, raw_name, group_name, display_number ON provider_channels
+         BEGIN
+             DELETE FROM provider_channels_fts WHERE rowid = old.rowid;
+             INSERT INTO provider_channels_fts(rowid, pc_id, provider_id, search_text)
+             VALUES (
+                 new.rowid,
+                 new.id,
+                 new.provider_id,
+                 CASE
+                     WHEN new.search_text != '' AND new.search_text != old.search_text THEN new.search_text
+                     ELSE new.search_text || ' ' || new.raw_name || ' ' || new.group_name || ' ' || new.display_number
+                 END
+             );
+         END;",
+    )
+    .map_err(|e| format!("Failed to create provider_channels_fts triggers: {e}"))
+}
+
+fn drop_pc_fts_triggers(conn: &Connection) -> Result<(), String> {
+    conn.execute_batch(
+        "DROP TRIGGER IF EXISTS trg_pc_fts_ai;
+         DROP TRIGGER IF EXISTS trg_pc_fts_ad;
+         DROP TRIGGER IF EXISTS trg_pc_fts_au;",
+    )
+    .map_err(|e| format!("Failed to drop provider_channels_fts triggers: {e}"))
+}
+
+fn rebuild_pc_fts(conn: &Connection) -> Result<(), String> {
+    conn.execute("DELETE FROM provider_channels_fts", [])
+        .map_err(|e| format!("Failed to clear provider_channels_fts: {e}"))?;
+    conn.execute(
+        "INSERT INTO provider_channels_fts(rowid, pc_id, provider_id, search_text)
+         SELECT rowid, id, provider_id, search_text FROM provider_channels",
+        [],
+    )
+    .map_err(|e| format!("Failed to rebuild provider_channels_fts: {e}"))?;
+    Ok(())
+}
+
+pub fn build_provider_channel_search_text(
+    raw_name: &str,
+    normalized_name: &str,
+    group_name: &str,
+    display_number: &str,
+) -> String {
+    normalize_search_text(&format!(
+        "{raw_name} {normalized_name} {group_name} {display_number}"
+    ))
+}
+
 pub fn validate_category_scope(scope: &str) -> Result<&'static str, String> {
     match scope.trim() {
         "live" => Ok("live"),
@@ -2092,19 +2367,19 @@ pub fn get_unified_categories_sync(
                         AND pc_a.is_active = 1
                   )
                 UNION
-                SELECT pcat.canonical_category_id AS cat_id, cc.id AS canon_id
-                FROM canonical_channels cc
-                INNER JOIN provider_channels pc
-                    ON pc.canonical_channel_id = cc.id
-                   AND pc.provider_id = ?1
+                SELECT pcat.canonical_category_id AS cat_id, pc.canonical_channel_id AS canon_id
+                FROM provider_categories pcat
+                INNER JOIN provider_channels pc INDEXED BY idx_provider_channels_prov_active_group_canon
+                    ON pc.provider_id = pcat.provider_id
                    AND pc.is_active = 1
-                INNER JOIN provider_categories pcat
-                    ON pcat.provider_id = pc.provider_id
-                   AND pcat.scope = 'live'
-                   AND pcat.raw_group = pc.group_name
+                   AND pc.group_name = pcat.raw_group
+                INNER JOIN canonical_channels cc
+                    ON cc.id = pc.canonical_channel_id
+                   AND cc.provider_id = ?1
+                   AND cc.override_category_id IS NULL
                 WHERE ?2 = 'live'
-                  AND cc.provider_id = ?1
-                  AND cc.override_category_id IS NULL
+                  AND pcat.provider_id = ?1
+                  AND pcat.scope = 'live'
                   AND pcat.canonical_category_id IS NOT NULL
                   AND (?3 = 1 OR pcat.hidden = 0)
             ),
@@ -2253,38 +2528,36 @@ pub fn get_channels_for_canonical_category_with_mode_sync(
 
     let canon_ids: Vec<String> = {
         let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT cc.id
-                 FROM canonical_channels cc
-                 WHERE cc.provider_id = ?2
-                   AND (
-                        (
-                            cc.override_category_id = ?1
-                            AND EXISTS (
-                                SELECT 1
-                                FROM provider_channels pc_a
-                                WHERE pc_a.canonical_channel_id = cc.id
-                                  AND pc_a.provider_id = ?2
-                                  AND pc_a.is_active = 1
-                            )
-                        )
-                        OR (
-                            cc.override_category_id IS NULL
-                            AND EXISTS (
-                                SELECT 1
-                                FROM provider_channels pc
-                                INNER JOIN provider_categories pcat
-                                    ON pcat.provider_id = pc.provider_id
-                                   AND pcat.scope = 'live'
-                                   AND pcat.raw_group = pc.group_name
-                                WHERE pc.canonical_channel_id = cc.id
-                                  AND pc.provider_id = ?2
-                                  AND pc.is_active = 1
-                                  AND pcat.canonical_category_id = ?1
-                            )
-                        )
-                   )
-                 ORDER BY LOWER(cc.display_name) ASC, cc.id ASC",
+            .prepare_cached(
+                "WITH members AS (
+                    SELECT cc.id AS canon_id, cc.display_name AS display_name
+                    FROM canonical_channels cc
+                    WHERE cc.provider_id = ?2
+                      AND cc.override_category_id = ?1
+                      AND EXISTS (
+                          SELECT 1
+                          FROM provider_channels pc_a
+                          WHERE pc_a.provider_id = ?2
+                            AND pc_a.is_active = 1
+                            AND pc_a.canonical_channel_id = cc.id
+                      )
+                    UNION
+                    SELECT cc.id AS canon_id, cc.display_name AS display_name
+                    FROM provider_categories pcat
+                    INNER JOIN provider_channels pc INDEXED BY idx_provider_channels_prov_active_group_canon
+                        ON pc.provider_id = pcat.provider_id
+                       AND pc.is_active = 1
+                       AND pc.group_name = pcat.raw_group
+                    INNER JOIN canonical_channels cc
+                        ON cc.id = pc.canonical_channel_id
+                       AND cc.provider_id = ?2
+                       AND cc.override_category_id IS NULL
+                    WHERE pcat.provider_id = ?2
+                      AND pcat.scope = 'live'
+                      AND pcat.canonical_category_id = ?1
+                )
+                SELECT canon_id FROM members
+                ORDER BY LOWER(display_name) ASC, canon_id ASC",
             )
             .map_err(|e| format!("Failed to prepare canonical category channels query: {e}"))?;
 
@@ -2852,14 +3125,30 @@ pub fn upsert_live_channels_with_options_sync(
         .transaction()
         .map_err(|e| format!("Failed to start channel upsert transaction: {e}"))?;
 
+    // For large batch upserts, defer FTS5 trigram indexing to a single batch rebuild
+    // at transaction end instead of 25k row-by-row trigger updates.
+    let bulk_fts_defer = channels.len() >= 250
+        && tx
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_channels_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+    if bulk_fts_defer {
+        drop_pc_fts_triggers(&tx)?;
+    }
+
     let mut count = 0usize;
     {
         let mut insert_canon = tx
             .prepare_cached(
                 "INSERT INTO canonical_channels
                     (id, provider_id, display_name, normalized_name, group_name, logo_url, pinned_source_id,
-                     digits_sig, timeshift, lang_family, region_tag, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?11)
+                     digits_sig, timeshift, lang_family, region_tag, search_text, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?8, ?9, ?10, ?11, ?12, ?12)
                  ON CONFLICT(id) DO UPDATE SET
                     display_name = excluded.display_name,
                     normalized_name = excluded.normalized_name,
@@ -2869,6 +3158,7 @@ pub fn upsert_live_channels_with_options_sync(
                     timeshift = excluded.timeshift,
                     lang_family = excluded.lang_family,
                     region_tag = excluded.region_tag,
+                    search_text = excluded.search_text,
                     updated_at = excluded.updated_at",
             )
             .map_err(|e| format!("Failed to prepare canonical insert: {e}"))?;
@@ -2879,8 +3169,8 @@ pub fn upsert_live_channels_with_options_sync(
                     (id, provider_id, remote_id, canonical_channel_id, raw_name, group_name, logo_url, cmd,
                      advertised_res, has_catchup, archive_duration_hours, is_active,
                      normalized_name, tokens_json, digits_sig, timeshift, lang_family, region_tag,
-                     is_backup_tag, display_number, epg_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?21)
+                     is_backup_tag, display_number, epg_id, search_text, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?22)
                  ON CONFLICT(provider_id, remote_id) DO UPDATE SET
                     raw_name = excluded.raw_name,
                     group_name = excluded.group_name,
@@ -2899,9 +3189,24 @@ pub fn upsert_live_channels_with_options_sync(
                     is_backup_tag = excluded.is_backup_tag,
                     display_number = excluded.display_number,
                     epg_id = COALESCE(excluded.epg_id, provider_channels.epg_id),
+                    search_text = excluded.search_text,
                     updated_at = excluded.updated_at",
             )
             .map_err(|e| format!("Failed to prepare provider_channel insert: {e}"))?;
+
+        let mut select_existing_canon = tx
+            .prepare_cached(
+                "SELECT canonical_channel_id FROM provider_channels WHERE provider_id = ?1 AND remote_id = ?2",
+            )
+            .map_err(|e| format!("Failed to prepare existing canonical lookup: {e}"))?;
+
+        let mut update_canon_logo = tx
+            .prepare_cached(
+                "UPDATE canonical_channels
+                 SET logo_url = ?1, updated_at = ?2
+                 WHERE id = ?3 AND (logo_url IS NULL OR TRIM(logo_url) = '')",
+            )
+            .map_err(|e| format!("Failed to prepare canonical logo update: {e}"))?;
 
         let mut find_exact_canon = tx
             .prepare_cached(
@@ -2924,6 +3229,9 @@ pub fn upsert_live_channels_with_options_sync(
             )
             .map_err(|e| format!("Failed to prepare exact canonical lookup: {e}"))?;
 
+        let mut exact_cache: HashMap<(String, String, i32, String, Option<String>), String> =
+            HashMap::new();
+
         for (ch, group_name) in channels {
             if ch.id.trim().is_empty() {
                 continue;
@@ -2943,55 +3251,72 @@ pub fn upsert_live_channels_with_options_sync(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToOwned::to_owned);
+            let pc_search_text = build_provider_channel_search_text(
+                &ch.name,
+                &norm.normalized_name,
+                group_name,
+                &clean_number,
+            );
 
-            let existing_canon: Option<String> = tx
-                .query_row(
-                    "SELECT canonical_channel_id FROM provider_channels WHERE provider_id = ?1 AND remote_id = ?2",
-                    params![provider_id, ch.id],
-                    |row| row.get(0),
-                )
+            let existing_canon: Option<String> = select_existing_canon
+                .query_row(params![provider_id, ch.id], |row| row.get(0))
                 .optional()
                 .map_err(|e| format!("Failed to look up existing provider channel: {e}"))?;
 
             let target_canon = if let Some(existing) = existing_canon {
                 existing
             } else {
-                let matched_exact = if auto_merge_channels
+                let exact_key = if auto_merge_channels
                     && !norm.lang_family.is_empty()
                     && !norm.normalized_name.is_empty()
                 {
-                    find_exact_canon
-                        .query_row(
-                            params![
-                                norm.normalized_name,
-                                norm.digits_sig,
-                                norm.timeshift,
-                                norm.lang_family,
-                                norm.region_tag,
-                                pc_id,
-                                provider_id
-                            ],
-                            |row| row.get::<_, String>(0),
-                        )
-                        .optional()
-                        .map_err(|e| format!("Failed to query exact canonical match: {e}"))?
+                    Some((
+                        norm.normalized_name.clone(),
+                        norm.digits_sig.clone(),
+                        norm.timeshift,
+                        norm.lang_family.clone(),
+                        norm.region_tag.clone(),
+                    ))
+                } else {
+                    None
+                };
+
+                let matched_exact = if let Some(ref key) = exact_key {
+                    if let Some(cached_id) = exact_cache.get(key) {
+                        Some(cached_id.clone())
+                    } else {
+                        find_exact_canon
+                            .query_row(
+                                params![
+                                    norm.normalized_name,
+                                    norm.digits_sig,
+                                    norm.timeshift,
+                                    norm.lang_family,
+                                    norm.region_tag,
+                                    pc_id,
+                                    provider_id
+                                ],
+                                |row| row.get::<_, String>(0),
+                            )
+                            .optional()
+                            .map_err(|e| format!("Failed to query exact canonical match: {e}"))?
+                    }
                 } else {
                     None
                 };
 
                 if let Some(matched_id) = matched_exact {
+                    if let Some(key) = exact_key {
+                        exact_cache.entry(key).or_insert_with(|| matched_id.clone());
+                    }
                     if let Some(ref logo) = ch.logo {
                         if !logo.trim().is_empty() {
-                            let _ = tx.execute(
-                                "UPDATE canonical_channels
-                                 SET logo_url = ?1, updated_at = ?2
-                                 WHERE id = ?3 AND (logo_url IS NULL OR TRIM(logo_url) = '')",
-                                params![logo, now, matched_id],
-                            );
+                            let _ = update_canon_logo.execute(params![logo, now, matched_id]);
                         }
                     }
                     matched_id
                 } else {
+                    let cc_search_text = normalize_search_text(&ch.name);
                     insert_canon
                         .execute(params![
                             canon_id,
@@ -3004,9 +3329,13 @@ pub fn upsert_live_channels_with_options_sync(
                             norm.timeshift,
                             norm.lang_family,
                             norm.region_tag,
+                            cc_search_text,
                             now
                         ])
                         .map_err(|e| format!("Failed to insert canonical channel: {e}"))?;
+                    if let Some(key) = exact_key {
+                        exact_cache.insert(key, canon_id.clone());
+                    }
                     canon_id
                 }
             };
@@ -3033,6 +3362,7 @@ pub fn upsert_live_channels_with_options_sync(
                     is_backup,
                     clean_number,
                     clean_epg_id,
+                    pc_search_text,
                     now
                 ])
                 .map_err(|e| format!("Failed to upsert provider channel: {e}"))?;
@@ -3054,6 +3384,11 @@ pub fn upsert_live_channels_with_options_sync(
                 sync_provider_categories_in_tx(&tx, provider_id, "live", &distinct_groups)?;
             }
         }
+    }
+
+    if bulk_fts_defer {
+        rebuild_pc_fts(&tx)?;
+        create_pc_fts_triggers(&tx)?;
     }
 
     tx.commit()
@@ -3508,7 +3843,7 @@ pub fn load_canonical_feeds_map_sync(
             .map(rusqlite::types::Value::Text)
             .collect();
         let mut stmt = conn
-            .prepare(&sql)
+            .prepare_cached(&sql)
             .map_err(|e| format!("Failed to prepare canonical feeds query: {e}"))?;
         let rows = stmt
             .query_map(params_from_iter(bind), |r| {
@@ -3858,6 +4193,680 @@ pub fn get_canonical_channel_for_remote_sync(
         "*".to_string(),
         feeds.clone(),
     ))
+}
+
+/// Returns SQLite `PRAGMA compile_options` reported by the bundled `rusqlite` engine.
+pub fn sqlite_compile_options(conn: &Connection) -> Vec<String> {
+    let Ok(mut stmt) = conn.prepare("PRAGMA compile_options") else {
+        return Vec::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .ok()
+        .map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+/// Normalizes a search query or haystack: NFD folds diacritics/accents, strips Arabic tatweel,
+/// replaces common IPTV delimiters (`|`, `:`, `-`, `/`, `_`, brackets, punctuation) with spaces,
+/// lowercases, and collapses whitespace.
+pub fn normalize_search_text(input: &str) -> String {
+    let folded = fold_nfd(input);
+    let mut out = String::with_capacity(folded.len());
+    let mut last_space = true;
+    for c in folded.chars() {
+        if c == '\u{0640}' {
+            // Arabic tatweel / kashida
+            continue;
+        }
+        if c.is_alphanumeric() {
+            out.push(c);
+            last_space = false;
+        } else if !last_space {
+            out.push(' ');
+            last_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+/// Counts active live `provider_channels` synced for `provider_id`.
+pub fn count_active_live_channels_sync(
+    conn: &Connection,
+    provider_id: &str,
+) -> Result<usize, String> {
+    let cnt: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM provider_channels WHERE provider_id = ?1 AND is_active = 1",
+            params![provider_id],
+            |r| r.get(0),
+        )
+        .map_err(|e| format!("Failed to count active live channels for '{provider_id}': {e}"))?;
+    Ok(cnt.max(0) as usize)
+}
+
+/// Provider-scoped, accent/delimiter-normalized, paginated live channel search.
+///
+/// - When `channel_merging_enabled == true`: returns strictly 1 row per `canonical_id`,
+///   matching either the canonical `display_name` OR any active feed's `raw_name`,
+///   `normalized_name`, `group_name`, or `display_number`.
+/// - When `channel_merging_enabled == false`: returns strictly 1 row per `provider_channel_id`,
+///   matching that feed's `raw_name`, `normalized_name`, `group_name`, or `display_number`.
+/// - Paginates BEFORE calling `load_canonical_feeds_map_sync` or loading telemetry so only
+///   the current page's rows are enriched and serialized over IPC.
+pub fn search_live_channels_sync(
+    conn: &Connection,
+    provider_id: &str,
+    query: &str,
+    category_filter: &LiveCategoryFilter,
+    channel_merging_enabled: bool,
+    page: usize,
+    page_size: usize,
+) -> Result<PagedChannelResponse, String> {
+    let effective_page_size = page_size.clamp(1, 200);
+    let target_page = page.max(1);
+    let offset = (target_page - 1) * effective_page_size;
+    let norm_query = normalize_search_text(query);
+    let query_tokens: Vec<&str> = norm_query.split_whitespace().collect();
+    let cat_id_label = match category_filter {
+        LiveCategoryFilter::All => "*".to_string(),
+        LiveCategoryFilter::Unified(id) => id.to_string(),
+        LiveCategoryFilter::ProviderGroup(g) => g.clone(),
+    };
+
+    // Fast SQL-paginated path for empty query on `All` channels (no full-table load in Rust!).
+    if query_tokens.is_empty() && matches!(category_filter, LiveCategoryFilter::All) {
+        if channel_merging_enabled {
+            let total_items: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM canonical_channels cc
+                     WHERE cc.provider_id = ?1
+                       AND EXISTS (
+                           SELECT 1 FROM provider_channels pc
+                           WHERE pc.provider_id = ?1
+                             AND pc.is_active = 1
+                             AND pc.canonical_channel_id = cc.id
+                       )",
+                    params![provider_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("Failed to count active canonical channels: {e}"))?
+                .max(0) as usize;
+            let page_canon_ids: Vec<String> = {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT cc.id FROM canonical_channels cc
+                         WHERE cc.provider_id = ?1
+                           AND EXISTS (
+                               SELECT 1 FROM provider_channels pc
+                               WHERE pc.provider_id = ?1
+                                 AND pc.is_active = 1
+                                 AND pc.canonical_channel_id = cc.id
+                           )
+                         ORDER BY LOWER(cc.display_name) ASC, cc.id ASC
+                         LIMIT ?2 OFFSET ?3",
+                    )
+                    .map_err(|e| format!("Failed to prepare paged canonical list: {e}"))?;
+                let rows = stmt
+                    .query_map(
+                        params![provider_id, effective_page_size as i64, offset as i64],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .map_err(|e| format!("Failed to execute paged canonical list: {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to read paged canonical id: {e}"))?;
+                rows
+            };
+            if page_canon_ids.is_empty() {
+                return Ok(PagedChannelResponse {
+                    page: target_page,
+                    total_items,
+                    page_size: effective_page_size,
+                    items: Vec::new(),
+                    cancelled: false,
+                });
+            }
+            let now_ts = Utc::now().timestamp();
+            let feeds_map = load_canonical_feeds_map_sync(conn, &page_canon_ids, now_ts)?;
+            let mut items = Vec::with_capacity(page_canon_ids.len());
+            for cid in page_canon_ids {
+                if let Some((canon_name, canon_logo, feeds)) = feeds_map.get(&cid) {
+                    let same_provider_feeds: Vec<ChannelFeedDto> = feeds
+                        .iter()
+                        .filter(|f| f.provider_id == provider_id)
+                        .cloned()
+                        .collect();
+                    if let Some(item) = build_canonical_channel_item(
+                        cid,
+                        canon_name,
+                        canon_logo.as_deref(),
+                        cat_id_label.clone(),
+                        same_provider_feeds,
+                    ) {
+                        items.push(item);
+                    }
+                }
+            }
+            return Ok(PagedChannelResponse {
+                page: target_page,
+                total_items,
+                page_size: effective_page_size,
+                items,
+                cancelled: false,
+            });
+        } else {
+            let total_items: usize = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM provider_channels
+                     WHERE provider_id = ?1 AND is_active = 1",
+                    params![provider_id],
+                    |r| r.get::<_, i64>(0),
+                )
+                .map_err(|e| format!("Failed to count active provider channels: {e}"))?
+                .max(0) as usize;
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT pc.remote_id, pc.canonical_channel_id, pc.raw_name,
+                            pc.display_number, pc.logo_url, pc.cmd, pc.has_catchup,
+                            pc.archive_duration_hours, pc.epg_id,
+                            COALESCE(pt.status, 'unknown'), pt.height, pt.fps, pc.advertised_res
+                     FROM provider_channels pc
+                     LEFT JOIN probe_telemetry pt ON pt.provider_channel_id = pc.id
+                     WHERE pc.provider_id = ?1 AND pc.is_active = 1
+                     ORDER BY LOWER(pc.raw_name) ASC, pc.id ASC
+                     LIMIT ?2 OFFSET ?3",
+                )
+                .map_err(|e| format!("Failed to prepare paged unmerged list: {e}"))?;
+            let items: Vec<ChannelItem> = stmt
+                .query_map(
+                    params![provider_id, effective_page_size as i64, offset as i64],
+                    |r| {
+                        let remote_id: String = r.get(0)?;
+                        let canon_id: String = r.get(1)?;
+                        let raw_name: String = r.get(2)?;
+                        let display_number: String = r.get(3)?;
+                        let logo_url: Option<String> = r.get(4)?;
+                        let cmd: String = r.get(5)?;
+                        let has_catchup: i64 = r.get(6)?;
+                        let archive_duration_hours: Option<i64> = r.get(7)?;
+                        let epg_id: Option<String> = r.get(8)?;
+                        let status: String = r.get(9)?;
+                        let height: Option<i64> = r.get(10)?;
+                        let fps: Option<f64> = r.get(11)?;
+                        let adv_res: Option<i64> = r.get(12)?;
+                        let is_fake_4k = compute_is_fake_4k(adv_res, &status, height);
+                        let best_resolution_label =
+                            format_probed_resolution_label(&status, height, fps, is_fake_4k);
+                        let number = if display_number.trim().is_empty() {
+                            remote_id.clone()
+                        } else {
+                            display_number
+                        };
+                        Ok(ChannelItem {
+                            id: remote_id,
+                            number,
+                            name: raw_name,
+                            logo: logo_url,
+                            category_id: cat_id_label.clone(),
+                            cmd,
+                            has_archive: has_catchup != 0,
+                            archive_duration_hours,
+                            canonical_id: Some(canon_id),
+                            epg_id,
+                            feed_count: 1,
+                            feeds: Vec::new(),
+                            best_resolution_label,
+                            best_is_fake_4k: is_fake_4k,
+                        })
+                    },
+                )
+                .map_err(|e| format!("Failed to execute paged unmerged list: {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read paged unmerged row: {e}"))?;
+            return Ok(PagedChannelResponse {
+                page: target_page,
+                total_items,
+                page_size: effective_page_size,
+                items,
+                cancelled: false,
+            });
+        }
+    }
+
+    // Build optional FTS5 trigram pre-filter expression for tokens with >= 3 Unicode chars.
+    let fts_tokens: Vec<String> = query_tokens
+        .iter()
+        .filter(|t| t.chars().count() >= 3)
+        .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+        .collect();
+    let use_fts = !fts_tokens.is_empty()
+        && conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'provider_channels_fts'",
+                [],
+                |_| Ok(true),
+            )
+            .optional()
+            .unwrap_or(None)
+            .unwrap_or(false);
+    let fts_expr = if use_fts {
+        Some(fts_tokens.join(" AND "))
+    } else {
+        None
+    };
+
+    // Row tuple uses pre-folded `search_text` columns (zero NFD normalization per row!).
+    type SearchRow = (
+        String,         // 0: pc.id
+        String,         // 1: pc.remote_id
+        String,         // 2: pc.canonical_channel_id
+        String,         // 3: pc.raw_name
+        String,         // 4: pc.search_text
+        String,         // 5: pc.display_number
+        Option<String>, // 6: pc.logo_url
+        String,         // 7: pc.cmd
+        i64,            // 8: pc.has_catchup
+        Option<i64>,    // 9: pc.archive_duration_hours
+        Option<String>, // 10: pc.epg_id
+        String,         // 11: cc.display_name
+        String,         // 12: cc.search_text
+        String,         // 13: pc.group_name
+    );
+
+    let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<SearchRow> {
+        Ok((
+            r.get(0)?,
+            r.get(1)?,
+            r.get(2)?,
+            r.get(3)?,
+            r.get(4)?,
+            r.get(5)?,
+            r.get(6)?,
+            r.get(7)?,
+            r.get(8)?,
+            r.get(9)?,
+            r.get(10)?,
+            r.get(11)?,
+            r.get(12)?,
+            r.get(13)?,
+        ))
+    };
+
+    let raw_rows: Vec<SearchRow> = match (category_filter, fts_expr.as_deref()) {
+        (LiveCategoryFilter::All, Some(expr)) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                            pc.raw_name, pc.search_text, pc.display_number,
+                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                     FROM provider_channels_fts fts
+                     INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
+                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                     WHERE provider_channels_fts MATCH ?1
+                       AND pc.provider_id = ?2
+                       AND cc.provider_id = ?2
+                       AND pc.is_active = 1",
+                )
+                .map_err(|e| format!("Failed to prepare FTS live search query (all): {e}"))?;
+            let rows = stmt
+                .query_map(params![expr, provider_id], map_row)
+                .map_err(|e| format!("Failed to execute FTS live search query (all): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read FTS live search row (all): {e}"))?;
+            rows
+        }
+        (LiveCategoryFilter::All, None) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                            pc.raw_name, pc.search_text, pc.display_number,
+                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                     FROM provider_channels pc INDEXED BY idx_provider_channels_provider_id
+                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                     WHERE pc.provider_id = ?1
+                       AND cc.provider_id = ?1
+                       AND pc.is_active = 1
+                       AND (?2 = '' OR instr(pc.search_text, ?2) > 0 OR instr(cc.search_text, ?2) > 0)",
+                )
+                .map_err(|e| format!("Failed to prepare live search query (all): {e}"))?;
+            let first_tok = query_tokens.first().copied().unwrap_or("");
+            let rows = stmt
+                .query_map(params![provider_id, first_tok], map_row)
+                .map_err(|e| format!("Failed to execute live search query (all): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read live search row (all): {e}"))?;
+            rows
+        }
+        (LiveCategoryFilter::ProviderGroup(group_name), Some(expr)) => {
+            let target_group = group_name.trim().to_string();
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                            pc.raw_name, pc.search_text, pc.display_number,
+                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                     FROM provider_channels_fts fts
+                     INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
+                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                     WHERE provider_channels_fts MATCH ?1
+                       AND pc.provider_id = ?2
+                       AND cc.provider_id = ?2
+                       AND pc.is_active = 1
+                       AND LOWER(TRIM(pc.group_name)) = LOWER(?3)",
+                )
+                .map_err(|e| format!("Failed to prepare FTS live search query (group): {e}"))?;
+            let rows = stmt
+                .query_map(params![expr, provider_id, target_group], map_row)
+                .map_err(|e| format!("Failed to execute FTS live search query (group): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read FTS live search row (group): {e}"))?;
+            rows
+        }
+        (LiveCategoryFilter::ProviderGroup(group_name), None) => {
+            let target_group = group_name.trim().to_string();
+            let mut stmt_exact = conn
+                .prepare_cached(
+                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                            pc.raw_name, pc.search_text, pc.display_number,
+                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                     FROM provider_channels pc INDEXED BY idx_provider_channels_prov_active_group_canon
+                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                     WHERE pc.provider_id = ?1
+                       AND pc.is_active = 1
+                       AND pc.group_name = ?2
+                       AND cc.provider_id = ?1",
+                )
+                .map_err(|e| format!("Failed to prepare exact live search query (group): {e}"))?;
+            let exact_rows = stmt_exact
+                .query_map(params![provider_id, target_group], map_row)
+                .map_err(|e| format!("Failed to execute exact live search query (group): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read exact live search row (group): {e}"))?;
+            if !exact_rows.is_empty() {
+                exact_rows
+            } else {
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                                pc.raw_name, pc.search_text, pc.display_number,
+                                pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                                pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                         FROM provider_channels pc INDEXED BY idx_provider_channels_provider_id
+                         INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                         WHERE pc.provider_id = ?1
+                           AND cc.provider_id = ?1
+                           AND pc.is_active = 1
+                           AND LOWER(TRIM(pc.group_name)) = LOWER(?2)",
+                    )
+                    .map_err(|e| format!("Failed to prepare live search query (group): {e}"))?;
+                let rows = stmt
+                    .query_map(params![provider_id, target_group], map_row)
+                    .map_err(|e| format!("Failed to execute live search query (group): {e}"))?
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(|e| format!("Failed to read live search row (group): {e}"))?;
+                rows
+            }
+        }
+        (LiveCategoryFilter::Unified(cat_id), Some(expr)) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                            pc.raw_name, pc.search_text, pc.display_number,
+                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                     FROM provider_channels_fts fts
+                     INNER JOIN provider_channels pc ON pc.rowid = fts.rowid
+                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                     WHERE provider_channels_fts MATCH ?1
+                       AND pc.provider_id = ?2
+                       AND cc.provider_id = ?2
+                       AND pc.is_active = 1
+                       AND (
+                           cc.override_category_id = ?3
+                           OR (
+                               cc.override_category_id IS NULL
+                               AND EXISTS (
+                                   SELECT 1
+                                   FROM provider_categories pcat
+                                   WHERE pcat.provider_id = pc.provider_id
+                                     AND pcat.scope = 'live'
+                                     AND pcat.raw_group = pc.group_name
+                                     AND pcat.canonical_category_id = ?3
+                               )
+                           )
+                       )",
+                )
+                .map_err(|e| format!("Failed to prepare FTS live search query (unified): {e}"))?;
+            let rows = stmt
+                .query_map(params![expr, provider_id, cat_id], map_row)
+                .map_err(|e| format!("Failed to execute FTS live search query (unified): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read FTS live search row (unified): {e}"))?;
+            rows
+        }
+        (LiveCategoryFilter::Unified(cat_id), None) => {
+            let mut stmt = conn
+                .prepare_cached(
+                    "SELECT pc.id, pc.remote_id, pc.canonical_channel_id,
+                            pc.raw_name, pc.search_text, pc.display_number,
+                            pc.logo_url, pc.cmd, pc.has_catchup, pc.archive_duration_hours,
+                            pc.epg_id, cc.display_name, cc.search_text, pc.group_name
+                     FROM provider_channels pc
+                     INNER JOIN canonical_channels cc ON cc.id = pc.canonical_channel_id
+                     WHERE pc.provider_id = ?1
+                       AND cc.provider_id = ?1
+                       AND pc.is_active = 1
+                       AND (
+                           cc.override_category_id = ?2
+                           OR (
+                               cc.override_category_id IS NULL
+                               AND EXISTS (
+                                   SELECT 1
+                                   FROM provider_categories pcat
+                                   WHERE pcat.provider_id = pc.provider_id
+                                     AND pcat.scope = 'live'
+                                     AND pcat.raw_group = pc.group_name
+                                     AND pcat.canonical_category_id = ?2
+                               )
+                           )
+                       )",
+                )
+                .map_err(|e| format!("Failed to prepare live search query (unified): {e}"))?;
+            let rows = stmt
+                .query_map(params![provider_id, cat_id], map_row)
+                .map_err(|e| format!("Failed to execute live search query (unified): {e}"))?
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to read live search row (unified): {e}"))?;
+            rows
+        }
+    };
+
+    // Fast zero-allocation check against pre-folded `search_text`; only falls back to
+    // folding `raw_name` when `use_fts` already narrowed the row (e.g. direct SQL UPDATE).
+    let row_matches = |row: &SearchRow, include_canon: bool| -> bool {
+        if query_tokens.is_empty() {
+            return true;
+        }
+        let pc_st = row.4.as_str();
+        let cc_st = row.12.as_str();
+        let all_in_pre_folded = query_tokens
+            .iter()
+            .all(|tok| pc_st.contains(tok) || (include_canon && cc_st.contains(tok)));
+        if all_in_pre_folded {
+            return true;
+        }
+        if use_fts {
+            let fallback = normalize_search_text(&format!(
+                "{} {} {} {}",
+                row.3,
+                row.13,
+                row.5,
+                if include_canon { row.11.as_str() } else { "" }
+            ));
+            return query_tokens.iter().all(|tok| fallback.contains(tok));
+        }
+        false
+    };
+
+    if channel_merging_enabled {
+        // Strictly 1 row per `canonical_id`. Match if canonical display_name OR any active feed matches.
+        let mut matched_canons: HashMap<String, String> = HashMap::new();
+        for row in &raw_rows {
+            let canon_id = &row.2;
+            if matched_canons.contains_key(canon_id) {
+                continue;
+            }
+            if row_matches(row, true) {
+                matched_canons.insert(canon_id.clone(), row.11.clone());
+            }
+        }
+
+        let mut ordered: Vec<(String, String)> = matched_canons
+            .into_iter()
+            .map(|(cid, name)| (cid, name.to_lowercase()))
+            .collect();
+        ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+
+        let total_items = ordered.len();
+        let page_canon_ids: Vec<String> = ordered
+            .into_iter()
+            .skip(offset)
+            .take(effective_page_size)
+            .map(|(cid, _)| cid)
+            .collect();
+
+        if page_canon_ids.is_empty() {
+            return Ok(PagedChannelResponse {
+                page: target_page,
+                total_items,
+                page_size: effective_page_size,
+                items: Vec::new(),
+                cancelled: false,
+            });
+        }
+
+        let now_ts = Utc::now().timestamp();
+        let feeds_map = load_canonical_feeds_map_sync(conn, &page_canon_ids, now_ts)?;
+        let mut items = Vec::with_capacity(page_canon_ids.len());
+        for cid in page_canon_ids {
+            if let Some((canon_name, canon_logo, feeds)) = feeds_map.get(&cid) {
+                let same_provider_feeds: Vec<ChannelFeedDto> = feeds
+                    .iter()
+                    .filter(|f| f.provider_id == provider_id)
+                    .cloned()
+                    .collect();
+                if let Some(item) = build_canonical_channel_item(
+                    cid,
+                    canon_name,
+                    canon_logo.as_deref(),
+                    cat_id_label.clone(),
+                    same_provider_feeds,
+                ) {
+                    items.push(item);
+                }
+            }
+        }
+
+        return Ok(PagedChannelResponse {
+            page: target_page,
+            total_items,
+            page_size: effective_page_size,
+            items,
+            cancelled: false,
+        });
+    }
+
+    // Merging OFF: strictly 1 row per `provider_channel_id`.
+    let mut matched_indices: Vec<(usize, String, String)> = Vec::new();
+    for (idx, row) in raw_rows.iter().enumerate() {
+        if row_matches(row, false) {
+            matched_indices.push((idx, row.3.to_lowercase(), row.0.clone()));
+        }
+    }
+
+    matched_indices.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.2.cmp(&b.2)));
+    let total_items = matched_indices.len();
+    let page_slice: Vec<usize> = matched_indices
+        .into_iter()
+        .skip(offset)
+        .take(effective_page_size)
+        .map(|(idx, _, _)| idx)
+        .collect();
+
+    if page_slice.is_empty() {
+        return Ok(PagedChannelResponse {
+            page: target_page,
+            total_items,
+            page_size: effective_page_size,
+            items: Vec::new(),
+            cancelled: false,
+        });
+    }
+
+    let page_remote_ids: Vec<String> = page_slice
+        .iter()
+        .map(|&idx| raw_rows[idx].1.clone())
+        .collect();
+    let tel_map: HashMap<String, ChannelTelemetry> =
+        get_channel_telemetry_sync(conn, provider_id, &page_remote_ids)?
+            .into_iter()
+            .map(|t| (t.remote_id.clone(), t))
+            .collect();
+
+    let mut items = Vec::with_capacity(page_slice.len());
+    for idx in page_slice {
+        let row = &raw_rows[idx];
+        let remote_id = &row.1;
+        let canon_id = &row.2;
+        let raw_name = &row.3;
+        let display_number = &row.5;
+        let logo_url = &row.6;
+        let cmd = &row.7;
+        let has_catchup = row.8;
+        let archive_duration_hours = row.9;
+        let epg_id = &row.10;
+        let number = if display_number.trim().is_empty() {
+            remote_id.clone()
+        } else {
+            display_number.clone()
+        };
+        let (best_resolution_label, best_is_fake_4k) = match tel_map.get(remote_id) {
+            Some(tel) => (
+                format_probed_resolution_label(&tel.status, tel.height, tel.fps, tel.is_fake_4k),
+                tel.is_fake_4k,
+            ),
+            None => (None, false),
+        };
+        items.push(ChannelItem {
+            id: remote_id.clone(),
+            number,
+            name: raw_name.clone(),
+            logo: logo_url.clone(),
+            category_id: cat_id_label.clone(),
+            cmd: cmd.clone(),
+            has_archive: has_catchup != 0,
+            archive_duration_hours,
+            canonical_id: Some(canon_id.clone()),
+            epg_id: epg_id.clone(),
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label,
+            best_is_fake_4k,
+        });
+    }
+
+    Ok(PagedChannelResponse {
+        page: target_page,
+        total_items,
+        page_size: effective_page_size,
+        items,
+        cancelled: false,
+    })
 }
 
 #[cfg(test)]
@@ -5276,5 +6285,143 @@ mod tests {
         with_dup.push(make_ch("999", "999", "Unindexed", "cat_x", false));
         let deduped = collapse_channels_to_canonical_sync(&conn, "p1", &with_dup).unwrap();
         assert_eq!(deduped.len(), 2, "1 merged canonical + 1 unique unindexed fallback");
+    }
+
+    #[test]
+    fn test_search_live_channels_normalization_scoping_and_merging_modes() {
+        let db = CatalogDb::open_in_memory().unwrap();
+        let mut conn = db.conn.lock().unwrap();
+
+        upsert_provider_sync(&conn, "p1", "Provider 1", "stalker", "p1").unwrap();
+        upsert_provider_sync(&conn, "p2", "Provider 2", "stalker", "p2").unwrap();
+
+        let make_ch = |id: &str, num: &str, name: &str, cat: &str, archive: bool| ChannelItem {
+            id: id.to_string(),
+            number: num.to_string(),
+            name: name.to_string(),
+            logo: None,
+            category_id: cat.to_string(),
+            cmd: format!("http://example.com/{id}.ts"),
+            has_archive: archive,
+            archive_duration_hours: if archive { Some(48) } else { None },
+            canonical_id: None,
+            epg_id: None,
+            feed_count: 1,
+            feeds: Vec::new(),
+            best_resolution_label: None,
+            best_is_fake_4k: false,
+        };
+
+        // Provider 1 channels: merged 2-feed "BE| La Une", French accented "Télé Cinéma", Arabic "الجزيرة"
+        let p1_rows = vec![
+            (make_ch("10", "10", "BE| La Une HD", "cat_be", false), "BE | General".into()),
+            (make_ch("11", "11", "BE| La Une FHD Backup", "cat_be_bk", true), "BE | Backup".into()),
+            (make_ch("20", "20", "FR| Télé Cinéma", "cat_fr", false), "FR | Cinema".into()),
+            (make_ch("30", "30", "AR| الجزيرة الإخبارية", "cat_ar", false), "AR | News".into()),
+            (make_ch("40", "40", "UK: Sky Sport 1", "cat_uk", false), "UK | Sports".into()),
+        ];
+        upsert_live_channels_with_options_sync(&mut conn, "p1", &p1_rows, true, true).unwrap();
+
+        // Mark one p1 channel inactive to verify inactive rows never appear.
+        conn.execute(
+            "UPDATE provider_channels SET is_active = 0 WHERE provider_id = 'p1' AND remote_id = '40'",
+            [],
+        )
+        .unwrap();
+
+        // Give feed 11 a distinct feed name while keeping both linked to canon::p1::10.
+        let canon_une = canonical_channel_id_for("p1", "10");
+        conn.execute(
+            "UPDATE provider_channels SET canonical_channel_id = ?1, raw_name = 'La Une Reserve FHD' WHERE provider_id = 'p1' AND remote_id = '11'",
+            params![canon_une],
+        )
+        .unwrap();
+
+        // Provider 2 channel with overlapping name to verify provider isolation.
+        let p2_rows = vec![
+            (make_ch("100", "100", "BE| La Une 4K", "cat_be", false), "BE | General".into()),
+        ];
+        upsert_live_channels_with_options_sync(&mut conn, "p2", &p2_rows, true, true).unwrap();
+
+        // Create unified category linking BE | General and BE | Backup on p1.
+        conn.execute(
+            "INSERT INTO canonical_categories (provider_id, scope, display_name, normalized_key, sort_order, hidden, is_custom)
+             VALUES ('p1', 'live', 'BE | Unified', 'be_unified_test', 1, 0, 0)",
+            [],
+        )
+        .unwrap();
+        let unified_be_id = conn.last_insert_rowid();
+        conn.execute(
+            "UPDATE provider_categories SET canonical_category_id = ?1 WHERE provider_id = 'p1' AND raw_group IN ('BE | General', 'BE | Backup')",
+            params![unified_be_id],
+        )
+        .unwrap();
+
+        // 1. Delimiter query ("be| la une") — merging ON => strictly 1 row; OFF => 2 rows?
+        // Note: feed 11 raw_name is "La Une Reserve FHD" and group is "BE | Backup", so both contain be + la + une!
+        let r_on = search_live_channels_sync(&conn, "p1", "be| la une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_on.total_items, 1, "merging ON must collapse to 1 canonical row");
+        assert_eq!(r_on.items[0].canonical_id.as_deref(), Some(canon_une.as_str()));
+        assert_eq!(r_on.items[0].feed_count, 2);
+        assert!(r_on.items[0].has_archive);
+
+        let r_off = search_live_channels_sync(&conn, "p1", "be| la une", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        assert_eq!(r_off.total_items, 2, "merging OFF must return both distinct provider rows");
+        let off_ids: HashSet<String> = r_off.items.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(off_ids.len(), 2);
+
+        // 2. Feed-name-only match ("reserve") finds canonical channel when merging ON.
+        let r_feed_on = search_live_channels_sync(&conn, "p1", "reserve", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_feed_on.total_items, 1);
+        assert_eq!(r_feed_on.items[0].canonical_id.as_deref(), Some(canon_une.as_str()));
+
+        let r_feed_off = search_live_channels_sync(&conn, "p1", "reserve", &LiveCategoryFilter::All, false, 1, 50).unwrap();
+        assert_eq!(r_feed_off.total_items, 1);
+        assert_eq!(r_feed_off.items[0].id, "11");
+
+        // 3. Accent/diacritic folding ("tele" <-> "Télé Cinéma", "télé" <-> "cinema").
+        let r_accent1 = search_live_channels_sync(&conn, "p1", "tele", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_accent1.total_items, 1);
+        let r_accent2 = search_live_channels_sync(&conn, "p1", "télé", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_accent2.total_items, 1);
+        let r_accent3 = search_live_channels_sync(&conn, "p1", "cinema", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_accent3.total_items, 1);
+
+        // 4. Arabic search.
+        let r_ar = search_live_channels_sync(&conn, "p1", "الجزيرة", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_ar.total_items, 1);
+        assert_eq!(r_ar.items[0].id, "30");
+
+        // 5. 1-char & 2-char queries work.
+        let r_1c = search_live_channels_sync(&conn, "p1", "m", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_1c.total_items, 1, "'m' matches FR| Télé Cinéma");
+        let r_2c = search_live_channels_sync(&conn, "p1", "be", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_2c.total_items, 1);
+
+        // 6. Inactive channel excluded.
+        let r_inactive = search_live_channels_sync(&conn, "p1", "sport", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_inactive.total_items, 0);
+
+        // 7. Zero-match query.
+        let r_zero = search_live_channels_sync(&conn, "p1", "zzzxxyy", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_zero.total_items, 0);
+        assert!(r_zero.items.is_empty());
+
+        // 8. Unified category filter ON vs OFF.
+        let r_uni_on = search_live_channels_sync(&conn, "p1", "une", &LiveCategoryFilter::Unified(unified_be_id), true, 1, 50).unwrap();
+        assert_eq!(r_uni_on.total_items, 1);
+        let r_uni_off = search_live_channels_sync(&conn, "p1", "une", &LiveCategoryFilter::Unified(unified_be_id), false, 1, 50).unwrap();
+        assert_eq!(r_uni_off.total_items, 2);
+
+        // 9. By Provider group filter ON vs OFF.
+        let r_grp_on = search_live_channels_sync(&conn, "p1", "une", &LiveCategoryFilter::ProviderGroup("BE | General".into()), true, 1, 50).unwrap();
+        assert_eq!(r_grp_on.total_items, 1);
+        let r_grp_off = search_live_channels_sync(&conn, "p1", "une", &LiveCategoryFilter::ProviderGroup("BE | General".into()), false, 1, 50).unwrap();
+        assert_eq!(r_grp_off.total_items, 1);
+
+        // 10. Provider isolation: p2 query only sees p2 channel.
+        let r_p2 = search_live_channels_sync(&conn, "p2", "la une", &LiveCategoryFilter::All, true, 1, 50).unwrap();
+        assert_eq!(r_p2.total_items, 1);
+        assert_eq!(r_p2.items[0].id, "100");
     }
 }

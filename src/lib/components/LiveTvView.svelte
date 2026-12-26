@@ -133,6 +133,7 @@
   let selectedCategoryId = $state('*');
   let channelSearch = $state('');
   let debouncedSearch = $state('');
+  let searchError: string | null = $state(null);
 
   let channelSlots: Record<number, ChannelItem> = $state({});
   let pageRanges: Array<{ page: number; start: number; end: number }> = [];
@@ -334,7 +335,7 @@
         return;
       }
     }
-    await resetAndLoad(selectedCategoryId, debouncedSearch);
+    await resetAndLoad(effectiveCategory(), debouncedSearch);
   }
 
   void listen<ChannelTelemetry>('catalog://telemetry-updated', (event) => {
@@ -416,6 +417,8 @@
     const q = (e.currentTarget as HTMLInputElement).value;
     channelSearch = q;
     favoritesOnly = false;
+    activeSmartCollectionId = null;
+    searchError = null;
     if (searchTimer) {
       clearTimeout(searchTimer);
       searchTimer = null;
@@ -452,6 +455,8 @@
       searchTimer = null;
     }
     channelSearch = '';
+    searchError = null;
+    activeSmartCollectionId = null;
     if (debouncedSearch !== '') {
       debouncedSearch = '';
       if (categoryViewMode === 'unified' && selectedUnifiedCategoryId !== null) {
@@ -821,6 +826,7 @@
     currentPage = 0;
     hasMore = true;
     loadingPage = false;
+    searchError = null;
     brokenLogoUrls = {};
   }
 
@@ -905,7 +911,11 @@
       scheduleVisibleEpg(startOffset, Math.min(endOffset, startOffset + 10));
     } catch (err) {
       if (seq === requestId) {
-        onNotify(String(err), true);
+        const msg = String(err);
+        if (query) {
+          searchError = msg;
+        }
+        onNotify(msg, true);
       }
     } finally {
       if (seq === requestId) {
@@ -1757,6 +1767,23 @@
     </div>
 
     <div class="flex-1 h-full min-h-0 overflow-hidden">
+      {#if searchError}
+        <div class="m-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+          Search failed: {searchError}
+        </div>
+      {:else if debouncedSearch && !loadingPage && loadedCount === 0}
+        <div class="flex h-full flex-col items-center justify-center gap-2 px-6 text-center text-xs text-slate-400">
+          <Search class="h-5 w-5 text-slate-600" />
+          <p>No channels matched <span class="font-semibold text-slate-200">"{debouncedSearch}"</span>.</p>
+          <button
+            type="button"
+            onclick={clearSearch}
+            class="mt-1 rounded-lg border border-surface-700 bg-surface-850 px-3 py-1 text-[11px] font-medium text-slate-200 hover:bg-surface-800"
+          >
+            Clear search
+          </button>
+        </div>
+      {:else}
       <VirtualList
         bind:this={virtualListRef}
         totalCount={loadingPage && loadedCount === 0 ? 10 : loadedCount}
@@ -1891,6 +1918,7 @@
           {/if}
         {/snippet}
       </VirtualList>
+      {/if}
     </div>
   </div>
 
